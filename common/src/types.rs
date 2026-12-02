@@ -111,7 +111,65 @@ pub struct Transaction {
     pub value: u64,            // Amount to transfer
 }
 
+/// Gas every transaction pays before it does anything: a base cost plus its
+/// payload bytes (Ethereum's intrinsic gas: 21,000 + 16 per non-zero byte +
+/// 4 per zero byte). Charged to every included transaction, whatever it does,
+/// so payload-carrying transactions (governance, staking, WASM deploys) cannot
+/// fill blocks or state for free.
+pub fn intrinsic_gas(payload: &[u8]) -> u64 {
+    const BASE: u64 = 21_000;
+    let zeros = payload.iter().filter(|b| **b == 0).count() as u64;
+    let nonzeros = payload.len() as u64 - zeros;
+    BASE.saturating_add(nonzeros.saturating_mul(16))
+        .saturating_add(zeros.saturating_mul(4))
+}
+
 impl Transaction {
+    /// See [`intrinsic_gas`].
+    pub fn intrinsic_gas(&self) -> u64 {
+        intrinsic_gas(&self.payload)
+    }
+
+    /// Price per gas this transaction pays in a block with `base_fee`
+    /// (EIP-1559): `min(max_fee, base_fee + tip)`. `None` when it cannot be
+    /// included at that base fee.
+    pub fn effective_gas_price(&self, base_fee: u64) -> Option<u64> {
+        if self.max_fee_per_gas < base_fee {
+            return None;
+        }
+        Some(
+            self.max_fee_per_gas
+                .min(base_fee.saturating_add(self.max_priority_fee_per_gas)),
+        )
+    }
+
+    /// Fee rules that hold regardless of state: the tip cannot exceed the fee
+    /// cap, the cap must cover `base_fee`, and the gas limit must cover the
+    /// intrinsic gas. A block containing a transaction that breaks one is
+    /// invalid; the pool and the block producer filter them out.
+    pub fn check_fee_rules(&self, base_fee: u64) -> Result<(), String> {
+        if self.max_priority_fee_per_gas > self.max_fee_per_gas {
+            return Err(format!(
+                "priority fee {} exceeds max fee {}",
+                self.max_priority_fee_per_gas, self.max_fee_per_gas
+            ));
+        }
+        if self.max_fee_per_gas < base_fee {
+            return Err(format!(
+                "max fee {} is below the base fee {}",
+                self.max_fee_per_gas, base_fee
+            ));
+        }
+        let intrinsic = self.intrinsic_gas();
+        if self.gas_limit < intrinsic {
+            return Err(format!(
+                "gas limit {} is below the intrinsic gas {}",
+                self.gas_limit, intrinsic
+            ));
+        }
+        Ok(())
+    }
+
     /// Canonical transaction hash (the message that gets signed).
     ///
     /// Every variable-length field is length-prefixed and every optional field

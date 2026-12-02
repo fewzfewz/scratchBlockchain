@@ -265,8 +265,13 @@ pub struct SignedTransaction {
     pub data: Bytes,
     pub nonce: u64,
     pub gas_limit: u64,
+    /// Max fee per gas (with `gas_priority_fee`, EIP-1559) or the gas price.
     pub gas_price: U256,
     pub chain_id: u64,
+    /// EIP-1559 tip cap. With a block base fee set, the sender pays
+    /// `min(gas_price, base_fee + tip)` per gas: the base fee is burned and
+    /// the tip goes to the block's coinbase. `None`: legacy pricing.
+    pub gas_priority_fee: Option<U256>,
 }
 
 impl SignedTransaction {
@@ -290,6 +295,7 @@ impl SignedTransaction {
             gas_limit,
             gas_price,
             chain_id,
+            gas_priority_fee: None,
         }
     }
 }
@@ -316,6 +322,15 @@ pub struct Simulation {
 pub struct EvmExecutor {
     db: EvmDb,
     chain_id: u64,
+    block: BlockParams,
+}
+
+/// The part of revm's block environment the node sets per block.
+#[derive(Debug, Clone, Copy, Default)]
+struct BlockParams {
+    number: u64,
+    base_fee: u64,
+    coinbase: Address,
 }
 
 impl EvmExecutor {
@@ -328,11 +343,23 @@ impl EvmExecutor {
         Self {
             db: EvmDb::new(store),
             chain_id,
+            block: BlockParams::default(),
         }
     }
 
     pub fn chain_id(&self) -> u64 {
         self.chain_id
+    }
+
+    /// Set the block being executed: its height, base fee (burned by every
+    /// EVM transaction) and coinbase (receives the tips; the proposer). With
+    /// the revm default of coinbase 0x0, all EVM fees were sent to 0x0.
+    pub fn set_block_env(&mut self, number: u64, base_fee: u64, coinbase: Address) {
+        self.block = BlockParams {
+            number,
+            base_fee,
+            coinbase,
+        };
     }
 
     pub fn set_block_hash_provider<F>(&mut self, provider: F)
@@ -403,12 +430,21 @@ impl EvmExecutor {
 
         let mut evm = EVM::new();
         evm.database(&mut self.db);
+        // CHAINID must return this chain's ID. revm defaults to 1 (Ethereum
+        // mainnet), which let EIP-712 signatures made for Ethereum contracts
+        // be replayed against contracts at the same address here, and made
+        // revm reject every tx once the chain ID is not 1.
+        evm.env.cfg.chain_id = self.chain_id;
 
         evm.env.tx.caller = tx.caller;
         evm.env.tx.value = tx.value;
         evm.env.tx.data = tx.data;
         evm.env.tx.gas_limit = tx.gas_limit;
         evm.env.tx.gas_price = tx.gas_price;
+        evm.env.tx.gas_priority_fee = tx.gas_priority_fee;
+        evm.env.block.number = U256::from(self.block.number);
+        evm.env.block.basefee = U256::from(self.block.base_fee);
+        evm.env.block.coinbase = self.block.coinbase;
         evm.env.tx.nonce = Some(tx.nonce); // FIX: Set nonce
         evm.env.tx.chain_id = Some(tx.chain_id); // FIX: Set chain ID
 
@@ -519,6 +555,11 @@ impl EvmExecutor {
         evm.env.tx.chain_id = None;
         evm.env.cfg.disable_balance_check = true;
         evm.env.cfg.disable_base_fee = true;
+        // Same CHAINID as real execution (the node fixes it at startup).
+        let chain_id = common::consensus_types::consensus_chain_id();
+        if chain_id != 0 {
+            evm.env.cfg.chain_id = chain_id;
+        }
 
         let result = evm
             .transact()

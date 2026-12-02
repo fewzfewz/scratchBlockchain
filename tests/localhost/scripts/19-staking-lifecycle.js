@@ -51,7 +51,9 @@ function precommit(wallet, height, blockByte) {
   const hash = Buffer.alloc(32, blockByte);
   const voter = Buffer.from(wallet.publicKey);
   const bytes = Buffer.concat([
-    Buffer.from('NEBULA_VOTE_V1'),
+    Buffer.from('NEBULA_VOTE_V2'),
+    // Chain ID bound into consensus signatures (network.numeric_chain_id).
+    u64(Number(process.env.NEBULA_CHAIN_ID || 1)),
     u64(height),
     u64(0),
     Buffer.of(2), // Step::Precommit

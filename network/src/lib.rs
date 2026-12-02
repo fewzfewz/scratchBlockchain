@@ -184,6 +184,12 @@ pub enum NetworkCommand {
 
     /// Query current network statistics (peers, connections, bytes)
     GetStats(tokio::sync::oneshot::Sender<NetworkStats>),
+
+    /// Replace the set of validator public keys whose votes and proposals
+    /// may be relayed. Consensus gossip signed by any other key is rejected
+    /// before it is forwarded, so throwaway keys cannot flood the mesh with
+    /// validly signed but meaningless votes.
+    SetValidatorSet(Vec<Vec<u8>>),
 }
 
 // ============================================================================
@@ -255,6 +261,11 @@ pub struct NetworkService {
 
     /// Cumulative gossip bytes sent (application layer)
     bytes_tx: u64,
+
+    /// Validator public keys allowed to sign relayed consensus messages.
+    /// Empty until the node sends `SetValidatorSet` (then nothing is
+    /// filtered, so a node still starting up does not drop consensus).
+    validator_keys: HashSet<Vec<u8>>,
 }
 
 /// Return type for network service initialization
@@ -410,6 +421,7 @@ impl NetworkService {
             shutting_down: false,
             bytes_rx: 0,
             bytes_tx: 0,
+            validator_keys: HashSet::new(),
         };
 
         // Attempt to connect to known peers immediately
@@ -754,6 +766,14 @@ impl NetworkService {
                             self.reputation.report_bad_behavior(source, 20);
                             return Reject;
                         }
+                        if !self.signed_by_validator(&msg) {
+                            // Validly signed, but not by a validator: worthless
+                            // to consensus and must not be amplified. The
+                            // relay may be honest (set changes race), so it is
+                            // not penalized.
+                            debug!("Dropping consensus message from a non-validator key");
+                            return Reject;
+                        }
                         debug!("🗳️ Received consensus message from {}", source);
                         self.emit(NetworkEvent::ConsensusMessageReceived(msg));
                         Accept
@@ -771,6 +791,19 @@ impl NetworkService {
                 Reject
             }
         }
+    }
+
+    /// Whether a consensus message is signed by a known validator. Before the
+    /// node has provided a set, everything passes.
+    fn signed_by_validator(&self, msg: &ConsensusMessage) -> bool {
+        if self.validator_keys.is_empty() {
+            return true;
+        }
+        let signer = match msg {
+            ConsensusMessage::Vote(vote) => &vote.voter,
+            ConsensusMessage::Proposal(proposal) => &proposal.proposer,
+        };
+        self.validator_keys.contains(signer)
     }
 
     /// Handle network commands from the node
@@ -838,6 +871,10 @@ impl NetworkService {
             NetworkCommand::ListConnectedPeers(reply) => {
                 let peers: Vec<PeerId> = self.swarm.connected_peers().cloned().collect();
                 let _ = reply.send(peers);
+            }
+
+            NetworkCommand::SetValidatorSet(keys) => {
+                self.validator_keys = keys.into_iter().collect();
             }
 
             NetworkCommand::SavePeers => {

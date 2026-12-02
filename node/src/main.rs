@@ -183,17 +183,72 @@ struct BftPersistedState {
     last_saved: u64,
 }
 
-/// Load persisted BFT safety state. A missing or unreadable file (e.g. the
-/// pre-Phase-2 format) yields `None`.
-fn load_bft_state(path: &PathBuf) -> Option<BftSafetyState> {
-    let content = fs::read_to_string(path).ok()?;
-    match serde_json::from_str::<BftPersistedState>(&content) {
-        Ok(state) => Some(state.safety),
-        Err(e) => {
-            warn!("Ignoring unreadable BFT state at {}: {}", path.display(), e);
-            None
+/// Blocks `start_height..` (at most `limit`, clamped to `1..=SYNC_BATCH_SIZE`)
+/// for a sync response, kept under the sync codec's message limit.
+fn read_blocks_for_sync(
+    chain_store: &ChainStore,
+    start_height: u64,
+    limit: u32,
+) -> Result<Vec<Block>, String> {
+    let mut blocks = Vec::new();
+    let tip = chain_store
+        .get_latest_height()
+        .map_err(|e| e.to_string())?
+        .unwrap_or(0);
+    if start_height > tip {
+        return Ok(blocks);
+    }
+    let limit = u64::from(limit.clamp(1, SYNC_BATCH_SIZE));
+    let end = start_height.saturating_add(limit - 1).min(tip);
+    let mut bytes = 0usize;
+    for height in start_height..=end {
+        let Some(data) = chain_store
+            .get_block_by_height(height)
+            .map_err(|e| e.to_string())?
+        else {
+            continue;
+        };
+        bytes = bytes.saturating_add(data.len());
+        if bytes > network::protocol::MAX_MESSAGE_BYTES / 2 && !blocks.is_empty() {
+            break;
+        }
+        if let Ok(block) = serde_json::from_slice::<Block>(&data) {
+            blocks.push(block);
         }
     }
+    Ok(blocks)
+}
+
+/// Load persisted BFT safety state. A missing file yields `None` (first
+/// start). A file that exists but cannot be read or parsed is an error: it
+/// holds the signing watermark, and starting without it could make this
+/// validator sign a second, conflicting vote for a height it already voted
+/// on (a slashable double sign). The operator must fix or deliberately
+/// remove the file.
+fn load_bft_state(path: &PathBuf) -> Result<Option<BftSafetyState>, String> {
+    let content = match fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(format!(
+                "cannot read BFT safety state at {}: {}",
+                path.display(),
+                e
+            ))
+        }
+    };
+    serde_json::from_str::<BftPersistedState>(&content)
+        .map(|state| Some(state.safety))
+        .map_err(|e| {
+            format!(
+                "BFT safety state at {} is unreadable ({}). Refusing to start: \
+                 without it this validator could double-sign. Restore the file, or \
+                 delete it only if you are certain this key has not signed at the \
+                 current chain height.",
+                path.display(),
+                e
+            )
+        })
 }
 
 /// Node statistics
@@ -468,18 +523,26 @@ impl Node {
         // ================================================================
         // 6. Initialize Transaction Pool (MEV + account abstraction)
         // ================================================================
-        // Numeric chain ID signed into every tx. Non-numeric config values
-        // (e.g. "modular-testnet-1") fall back to 1, which clients default to.
-        let chain_id: u64 = config.network.chain_id.parse().unwrap_or(1);
+        // Numeric chain ID signed into every tx, vote and proposal. Startup
+        // fails if it is not configured (no silent fallback to 1).
+        let chain_id: u64 = config.network.resolve_chain_id()?;
+        common::consensus_types::set_consensus_chain_id(chain_id)?;
+        info!("⛓️  Chain ID {} ({})", chain_id, config.network.chain_id);
         let mempool_config = mempool::MempoolConfig {
             max_capacity: (config.security.max_tx_per_block * 2),
             max_per_sender: 100,
             min_fee_per_gas: 1_000_000_000,
             chain_id: Some(chain_id),
+            max_gas_per_tx: config.security.max_gas_per_block,
         };
         let validator_pubkeys: Vec<Vec<u8>> =
             validators.iter().map(|v| v.public_key.clone()).collect();
-        let tx_pool = Arc::new(TxPool::new(mempool_config, validator_pubkeys));
+        let pool_accounts = chain_store.clone();
+        let tx_pool = Arc::new(
+            TxPool::new(mempool_config, validator_pubkeys).with_account_reader(Arc::new(
+                move |addr: &[u8; 20]| node::accounts::load(&pool_accounts, addr),
+            )),
+        );
 
         // ================================================================
         // 6b. Initialize Slashing Tracker
@@ -506,7 +569,7 @@ impl Node {
             bft_start_height,
             signing_key.clone(),
         );
-        if let Some(saved) = load_bft_state(&bft_state_path) {
+        if let Some(saved) = load_bft_state(&bft_state_path)? {
             info!(
                 "🔐 Restored BFT safety state (last signed {:?}, locked: {})",
                 saved.last_signed,
@@ -718,6 +781,12 @@ impl Node {
     /// Run main event loop
     async fn run(&mut self) -> Result<(), Box<dyn std::error::Error>> {
         info!("🎉 Node fully initialized, starting consensus...");
+
+        // Let the network layer filter consensus gossip by the validator set
+        // from the start (and the engine pick up any set stored in the trie).
+        if let Err(e) = self.sync_validator_set().await {
+            warn!("Initial validator set sync failed: {}", e);
+        }
 
         // Start first round
         let current_round;
@@ -1322,7 +1391,11 @@ impl Node {
                 .await?;
 
         let exec_started = Instant::now();
-        let receipts = self.block_executor.lock().await.execute_and_commit(block)?;
+        let (receipts, fees) = {
+            let mut executor = self.block_executor.lock().await;
+            let receipts = executor.execute_and_commit(block)?;
+            (receipts, executor.last_block_fees())
+        };
         if !block.extrinsics.is_empty() {
             info!(
                 "⏱️ Executed {} txs of block {} in {} ms",
@@ -1331,8 +1404,6 @@ impl Node {
                 exec_started.elapsed().as_millis()
             );
         }
-
-        let total_fees = rewards::total_fees(&receipts, block.header.base_fee);
 
         if !proposer.is_empty() {
             if let Err(e) = node::governance_store::record_block_stats(
@@ -1349,7 +1420,7 @@ impl Node {
 
         let rewards = {
             let mut rm = self.reward_manager.lock().await;
-            rm.process_block(block, proposer, &voters, total_fees)
+            rm.process_block(block, proposer, &voters)
         };
         for (validator, amount) in rewards {
             if amount > 0 {
@@ -1390,15 +1461,21 @@ impl Node {
             warn!("Error applying runtime upgrades: {}", e);
         }
 
-        // Economic engine: burn 50% of fees; 10% to treasury
-        if total_fees > 0 {
-            info!(
-                "🔥 Fee burn: {} tokens burned from block fees",
-                total_fees / 2
+        // Base fees were taken from senders and are gone from accounts: 10%
+        // funds the treasury, the rest is burned. (This used to credit the
+        // treasury from nothing and only log a "burn".) Tips were already
+        // credited to the proposer during execution.
+        if fees.burned > 0 {
+            let to_treasury = fees.burned / 10;
+            debug!(
+                "🔥 Block {}: {} burned, {} to treasury, {} in tips",
+                block.header.slot,
+                fees.burned - to_treasury,
+                to_treasury,
+                fees.tips
             );
             if let Err(e) =
-                node::governance_store::collect_treasury_fee(&self.state_trie, total_fees / 10)
-                    .await
+                node::governance_store::collect_treasury_fee(&self.state_trie, to_treasury).await
             {
                 warn!("Treasury fee collection failed: {}", e);
             }
@@ -1550,6 +1627,12 @@ impl Node {
     }
 
     /// Serve a block-sync request from a peer with the blocks we have stored.
+    ///
+    /// Runs on a blocking worker, not the consensus event loop: reading and
+    /// decoding up to a full batch of blocks used to stall the loop that
+    /// drives BFT timeouts, so a peer spamming requests could make this
+    /// validator miss rounds. `limit` is clamped to `1..=SYNC_BATCH_SIZE`
+    /// (0 used to underflow `start + limit - 1`).
     async fn handle_block_request(
         &self,
         peer: PeerId,
@@ -1558,33 +1641,37 @@ impl Node {
         limit: u32,
         channel: ResponseChannel<BlockResponse>,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let mut blocks = Vec::new();
-        let tip = self.chain_store.get_latest_height()?.unwrap_or(0);
-        if start_height <= tip {
-            let end = (start_height + limit as u64 - 1).min(tip);
-            // Keep the response under the sync codec's message limit.
-            let mut bytes = 0usize;
-            for height in start_height..=end {
-                if let Some(data) = self.chain_store.get_block_by_height(height)? {
-                    bytes = bytes.saturating_add(data.len());
-                    if bytes > network::protocol::MAX_MESSAGE_BYTES / 2 && !blocks.is_empty() {
-                        break;
-                    }
-                    if let Ok(block) = serde_json::from_slice::<Block>(&data) {
-                        blocks.push(block);
-                    }
+        let chain_store = self.chain_store.clone();
+        let network_cmd_sender = self.network_cmd_sender.clone();
+        tokio::spawn(async move {
+            let read = tokio::task::spawn_blocking(move || {
+                read_blocks_for_sync(&chain_store, start_height, limit)
+            })
+            .await;
+            let blocks = match read {
+                Ok(Ok(blocks)) => blocks,
+                Ok(Err(e)) => {
+                    warn!("Sync: cannot read blocks for {}: {}", peer, e);
+                    Vec::new()
                 }
+                Err(e) => {
+                    warn!("Sync: block read task failed for {}: {}", peer, e);
+                    Vec::new()
+                }
+            };
+            debug!(
+                "Serving {} blocks to {} starting at height {}",
+                blocks.len(),
+                peer,
+                start_height
+            );
+            if let Err(e) = network_cmd_sender
+                .send(NetworkCommand::SendBlockResponse { channel, blocks })
+                .await
+            {
+                warn!("Sync: cannot send block response to {}: {}", peer, e);
             }
-        }
-        debug!(
-            "Serving {} blocks to {} starting at height {}",
-            blocks.len(),
-            peer,
-            start_height
-        );
-        self.network_cmd_sender
-            .send(NetworkCommand::SendBlockResponse { channel, blocks })
-            .await?;
+        });
         Ok(())
     }
 
@@ -1711,6 +1798,12 @@ impl Node {
         self.syncing = false;
         self.last_sync_attempt_at = Instant::now();
 
+        // Blocks applied by sync may have changed the validator set; refresh
+        // the engine and the gossip filter before resuming consensus.
+        if let Err(e) = self.sync_validator_set().await {
+            warn!("Validator set sync after block sync failed: {}", e);
+        }
+
         let tip = self.chain_store.get_latest_height()?.unwrap_or(0);
         if tip == 0 {
             return Ok(());
@@ -1761,6 +1854,15 @@ impl Node {
         if validators.is_empty() {
             return Ok(());
         }
+        // Gossip relays consensus messages only from these keys.
+        let keys: Vec<Vec<u8>> = validators
+            .iter()
+            .filter(|v| !v.slashed)
+            .map(|v| v.public_key.clone())
+            .collect();
+        self.network_cmd_sender
+            .send(NetworkCommand::SetValidatorSet(keys))
+            .await?;
         let mut engine = self.bft_engine.lock().await;
         let mut incoming: Vec<(Vec<u8>, u128)> = validators
             .iter()
@@ -1842,16 +1944,18 @@ impl Node {
             .iter()
             .filter(|t| t.sender == address && t.nonce >= onchain)
             .count() as u64;
+        let payload = serde_json::to_vec(&serde_json::json!({
+            "action": "evidence",
+            "evidence": evidence,
+        }))?;
         let mut tx = common::types::Transaction {
             sender: address,
             nonce: onchain + pending,
             public_key: [0; 32],
-            payload: serde_json::to_vec(&serde_json::json!({
-                "action": "evidence",
-                "evidence": evidence,
-            }))?,
+            payload: payload.clone(),
             signature: vec![],
-            gas_limit: 21_000,
+            // Every tx pays intrinsic gas for its payload.
+            gas_limit: common::types::intrinsic_gas(&payload),
             max_fee_per_gas: 1_000_000_000,
             max_priority_fee_per_gas: 1_000_000_000,
             chain_id: Some(self.chain_id),
@@ -1892,6 +1996,15 @@ impl Node {
             file.sync_all()?;
         }
         fs::rename(&tmp, &self.bft_state_path)?;
+        // The rename is durable only once the directory entry is synced.
+        if let Some(dir) = self.bft_state_path.parent() {
+            let dir = if dir.as_os_str().is_empty() {
+                std::path::Path::new(".")
+            } else {
+                dir
+            };
+            fs::File::open(dir)?.sync_all()?;
+        }
         Ok(())
     }
 

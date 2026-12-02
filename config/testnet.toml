@@ -1,5 +1,7 @@
 [network]
 chain_id = "modular-testnet-1"
+# Unique numeric chain ID signed into txs and votes. Mainnet must use its own.
+numeric_chain_id = 1
 p2p_port = 30333
 rpc_port = 9933
 bootstrap_nodes = [

@@ -1,0 +1,194 @@
+# Nebula — Pre-Mainnet Protocol & Security Audit
+
+## Context
+
+You asked for a hostile, mainnet-grade review. Your template's placeholders were empty, so I worked out the real architecture by reading the code (about 30k lines of Rust plus `Bridge.sol`) on branch `feat/production-readiness`:
+
+| Layer | What the code actually is |
+|---|---|
+| Language | Rust (tokio, libp2p, revm 3.5, wasmtime 21, RocksDB) |
+| Execution | Native Ed25519 transfers + revm EVM + wasmtime WASM, all in one flat state |
+| Consensus | Custom Tendermint-style BFT (`consensus/src/bft.rs`), stake-weighted proposer |
+| DA | **None.** Every node stores every block. The `da` crate is not used by `node`; its "KZG" is a SHA-256 Merkle root |
+| Settlement | **None.** A sovereign L1 plus a multisig lock/mint bridge to Ethereum |
+| Proofs | **None.** `ZkProver::prove(data) = sha256(data)`. The `rollup` crate is not in the workspace |
+| Target TPS/latency | Not stated. Timeouts are 3s propose / 3s prevote / 2s precommit |
+
+So this is a **monolithic BFT L1**, not a modular chain. Dimension 1 of your brief (DA stalls, fraud/validity proofs) mostly doesn't apply yet. The real risk is in execution economics, consensus edge cases, P2P, and the bridge.
+
+Several parts are already solid and should not be broken: atomic block staging (`storage/src/staged.rs`), the domain-separated extrinsics root, commit-certificate verification on sync, the persisted signing watermark written before each broadcast, and the deny-`unwrap` lint.
+
+---
+
+## 1. Executive Summary
+
+**Verdict: NOT READY.** This is devnet quality. Several bugs let anyone halt the chain for free or replay transactions across networks.
+
+**Top 3 risks**
+1. **Free chain halt and spam (C2, C3).** One transaction with an oversized `gas_limit` stops every block from including transactions. Separately, the mempool never checks balance, and governance, WASM and failed transactions pay no fees.
+2. **Chain identity collapse (C1, H5).** Every network silently runs as `chain_id = 1`. Transactions, bridge attestations and EVM `CHAINID` can be replayed across testnet, mainnet and even Ethereum mainnet. Votes have no chain binding, so honest validators who reuse keys can be slashed.
+3. **Bridge custody is centralized (H9).** One Ethereum owner key can take all locked funds. The Nebula→ETH path is an admin-token queue held in node memory.
+
+---
+
+## 2. Critical & High-Severity Issues
+
+### C1 — Every network has chain_id 1 · `node/src/main.rs:473`
+`config.network.chain_id.parse().unwrap_or(1)`. All configs use `"modular-testnet-1"`, which does not parse as a number, so the result is always 1. Mainnet would be 1 too.
+- **Exploit:** a transaction signed on testnet or devnet is valid on mainnet (same keys, same nonces). Bridge attestations (`attestation_message(chain_id, …)`) are bound to 1 as well. revm's `env.cfg.chain_id` is never set either, so `CHAINID` returns 1, which is Ethereum mainnet's ID. EIP-712 permits and meta-transactions signed for Ethereum contracts can be replayed against Nebula contracts deployed at the same address.
+- **Fix:** add a required numeric `chain_id: u64` to genesis and fail startup if it is missing or invalid. Persist it and check it on boot (`ChainStore::set_chain_id` already exists). Set `evm.env.cfg.chain_id`. Bind both the genesis hash and chain_id into the TX, HEADER, VOTE and PROPOSAL domains.
+
+### C2 — One free transaction halts block production · `node/src/block_producer.rs:657`
+The block-building loop hits `break` on the first transaction whose `gas_limit` exceeds the remaining block gas. Neither the mempool (`mempool/src/lib.rs:190`) nor gossip validation (`network/src/validate.rs:14`) caps `gas_limit`.
+- **Exploit:** submit one transaction with `gas_limit = 30_000_001` and the highest priority fee. It is always first in line and is never included, so it never pays. Every block from then on is empty: chain liveness is lost at zero cost. `total_gas_used + tx.gas_limit` is also unchecked u64 addition. With `gas_limit ≈ u64::MAX` it wraps in release builds, and the proposer then builds blocks that `validate_block` rejects.
+- **Fix:** reject `gas_limit > max_gas_per_block` (and below intrinsic gas) at RPC, mempool and gossip. Change `break` to `continue`, and use `checked_add`.
+
+### C3 — Spam that costs nothing
+- `mempool::add_transaction` never checks the sender's balance or on-chain nonce. With fresh keypairs × 100 txs each you can fill the 10k pool and evict honest transactions using a declared fee that is never paid.
+- Governance, staking, bridge-mint, `WASM:` and `WASMDEPLOY:` transactions only consume a nonce (`block_producer.rs:387-395`). They pay no fee. `WASMDEPLOY` stores a module of up to about 900 KB in state permanently, for free. That is a state-bloat attack.
+- A transaction that fails (bad nonce or insufficient balance) is charged nothing and its nonce is not consumed. Its signature stays valid forever, so anyone can rebroadcast it later once the account is funded. That is a delayed replay.
+- **Fix:** at admission, require `balance ≥ value + gas_limit·max_fee` and `nonce ≥ state_nonce` (cap how far ahead a nonce can be). Charge intrinsic gas plus per-byte calldata gas for **every** included transaction. Once a transaction is included, always bump its nonce and charge its fee, even if it fails (Ethereum semantics).
+
+### C4 — The EVM block environment is never set · `execution/src/evm.rs:400-425`
+`execute_transaction` builds `EVM::new()` and sets only `env.tx`. So `block.number = 0`, `timestamp = 1`, `coinbase = 0x0`, `basefee = 0`, block gas limit = MAX, and the spec is revm's default (unpinned). Headers have no timestamp field at all.
+- **Impact:** `sdk/javascript/contracts/DAO.sol` can never execute a proposal because `block.number > endBlock` is never true. Every deadline, timelock or TWAP contract breaks. EVM fees go to address 0x0. Bumping the revm version silently changes the opcode set, which means a consensus fork.
+- **Fix:** add `timestamp` to `Header`, validated as monotonic and within a drift bound of the median of last-commit times, CometBFT-style. Set `env.block.{number, timestamp, coinbase = proposer address, basefee, gas_limit}` and pin `SpecId` explicitly, gated by fork height.
+
+### H1 — Duplicate or replayed transactions overwrite receipts · `block_producer.rs:491`
+Receipts are keyed only by the transaction hash. `validate_block` does not reject duplicate hashes within a block or hashes already included in earlier blocks.
+- **Exploit:** a malicious proposer re-includes an already-executed transaction. It fails with a nonce error, and its failed receipt overwrites the original success receipt. That breaks exchanges and the bridge's `verify_nebula_lock_tx`, which reads receipt status.
+- **Fix:** reject blocks that contain duplicate hashes. Keep a consensus index `tx_hash → (height, idx)` and reject hashes already included. Store receipts by `(height, idx)` with a hash pointer.
+
+### H2 — WASM VM is a DoS and nondeterminism vector · `execution/src/lib.rs:64-126`
+- There is no `ResourceLimiter`, so one call can grow linear memory to 4 GB and OOM every validator.
+- The config is missing `cranelift_nan_canonicalization(true)` and leaves SIMD/relaxed-SIMD at defaults. NaN bit patterns can then differ between x86 and ARM validators, which splits consensus.
+- Fuel is a fixed constant unrelated to `gas_limit` and is never charged. Each transaction builds a new `Engine` and Cranelift-compiles a module of up to 1 MB, and that compile time is uncharged.
+- **Fix:** use a deterministic `Config` (NaN canonicalization on; SIMD, relaxed-SIMD and threads off), `StoreLimits` for memory and tables, fuel derived from `gas_limit`, a cached compiled module per code hash, a module size cap, and per-byte deploy gas. Alternatively, drop WASM before mainnet.
+
+### H3 — Gossip amplification and weak P2P sybil resistance · `network/src/validate.rs:59`, `network/src/lib.rs:282-347`
+- `consensus_message` accepts **any** vote with a valid signature, even from a key outside the validator set. Such votes are relayed across the whole mesh and dropped only later at the node, costing an Ed25519 verify at every hop. Per-peer rate limits do nothing against sybils.
+- Gossipsub runs without peer scoring. The libp2p identity is regenerated on every start, so bootstrap `/p2p/<id>` addresses break and bans don't persist. Kademlia uses defaults. There are no per-IP or subnet caps.
+- **Fix:** give the gossip validator a snapshot of the validator set and `Reject` non-validator votes and proposals from non-proposers. Enable `peer_score_params` with topic scores. Persist the node key. Add per-IP and subnet connection limits. Document a sentry-node topology for validators.
+
+### H4 — Block sync is served on the consensus event loop · `node/src/main.rs:1553`
+`handle_block_request` reads and JSON-decodes up to 16 MB of blocks synchronously inside the same `select!` loop that drives BFT timeouts. Inbound requests are not rate-limited. `start_height + limit - 1` underflows when `limit = 0`. A peer that spams requests makes the validator miss rounds.
+- **Fix:** serve sync from a separate task using a read-only snapshot. Rate-limit per peer, clamp `limit` to `1..=SYNC_BATCH_SIZE`, and return the stored raw bytes without re-decoding.
+
+### H5 — Consensus signatures replay across networks · `common/src/consensus_types.rs:84,118`
+`Vote::signing_bytes` and `Proposal::signing_bytes` include no chain_id or genesis hash. A testnet vote and a mainnet vote at the same (height, round, step) together form valid `DoubleSignEvidence`, so an honest validator who reuses a key gets slashed on mainnet. **Fix:** covered by C1's domain binding.
+
+### H6 — BFT safety-state persistence can silently reset · `node/src/main.rs:188, 1875`
+- If the state file exists but cannot be parsed, `load_bft_state` returns `None` and the signing watermark resets. That leads to double-signing after disk corruption or a format change.
+- After the rename, the parent directory is not fsynced.
+- On every vote, the code serializes and fsyncs the whole locked `Block` (up to 1 MB) with blocking `std::fs` inside the async runtime.
+- **Fix:** refuse to start if the file is present but invalid. fsync the directory. Persist only `(h, r, step, lock_hash, lock_round)` and use `spawn_blocking`. Consider a remote signer with its own watermark.
+
+### H7 — The lock/unlock rule deviates from Tendermint · `consensus/src/bft.rs:301-313, 268`
+`Proposal` has no `valid_round` (POL round). A locked validator re-prevotes for a new value only if it already sees a polka in the *current* round. That is not Algorithm 1 of Buchman–Kwon–Milošević, lines 28–33. Liveness under a Byzantine proposer plus partial synchrony is therefore unproven.
+Proposer equivocation (several signed proposals in one round) is not turned into evidence. `proposals_by_hash.len() >= 512 → clear()` lets an equivocating proposer evict the valid proposal.
+- **Fix:** add `valid_round` to proposals and implement the paper's rules exactly. Model-check against Informal Systems' Quint/TLA+ Tendermint spec. Record proposal-equivocation evidence. Or replace the engine with CometBFT (ABCI++) or `malachite`.
+
+### H8 — "Modular" components are stubs (`da/`, `zk/`, `rollup/`)
+`KzgCommitment` is SHA-256 Merkle, `ZkProver::verify` compares SHA-256 hashes (anyone can forge it), and DA sampling is not connected. Anything that trusts `verify_state_transition` is trivially bypassed. **Fix:** remove these crates from the mainnet build or put them behind a feature flag, and stop advertising them. Integrating real DA is a separate project.
+
+### H9 — Bridge trust model (`interop/contracts/Bridge.sol`, `node/src/bridge_mint.rs`, `node/src/rpc/bridge.rs`)
+- **Owner can drain the bridge:** `addRelayer`/`updateRequiredSignatures` are `onlyOwner` with no timelock. One compromised owner key can add its own relayers and unlock everything.
+- `MessageLib.hash` omits `address(this)`, so signatures replay across redeployments that share the same chain pair.
+- Fee-on-transfer and rebasing ERC-20s make the bridge insolvent, because the contract credits `amount` rather than the balance delta.
+- On the Nebula side, mints are deduplicated by ETH tx hash only. Two `TokensLocked` events in one ETH transaction mint once, and the second deposit is lost. The relayer set is fixed at genesis with no rotation, and there is no per-period mint cap.
+- The Nebula→ETH unlock uses an admin-token queue held in node memory, not consensus. `req.eth_recipient` overrides the recipient (`rpc/bridge.rs:422`), and `req.eth_rpc_url` makes the node fetch a URL the caller chooses (admin-only SSRF).
+- **Fix:** owner → Gnosis Safe plus a 48h timelock, with a separate pause guardian. Hash `address(this)` and `block.chainid`. Use balance-delta accounting. Dedupe by `(txHash, logIndex)` or `messageId`. Add rate limits and caps on both sides. Allow relayer rotation through governance. Make unlock a consensus-recorded burn whose recipient comes from the signed transaction, with relayer ECDSA attestations, mirroring the mint flow.
+
+### H10 — Transfer `value` is `u64` · `common/src/types.rs:111`
+With 18 decimals, the maximum transfer is about 18.44 tokens per transaction, while balances are `u128` and the block reward alone is 10 tokens. Changing it later changes the transaction hash format (a hard fork), so it has to be fixed **before genesis**. Use `u128`, or U256 to match EVM.
+
+### H11 — Fee market and monetary accounting are broken
+- `header.gas_used` is never set and `validate_block` doesn't check it. `calculate_next_base_fee` therefore always sees 0, and the base fee decays to a floor near 0 for good.
+- `base_fee` is never enforced against `max_fee_per_gas`.
+- Native transfers charge `gas_limit·max_fee` with no refund. EVM fees go to `0x0`.
+- Rewards **mint** "20% of fees" to the proposer and 10% to the treasury from nothing. "Burn 50%" only writes a log line (`main.rs:1396`). Issuance is a fixed 10 tokens per block with no cap.
+- The supply invariant is not maintained, and nothing tests it.
+- **Fix:** set and validate `gas_used`. Use integer EIP-1559 math (replacing the f64 code in `execution/src/gas.rs:117`). Charge `gas_used·(base_fee + tip)`, burn the base fee, and move the tip to the proposer. Pay rewards out of collected fees plus a defined issuance schedule. Add a `total_supply` invariant check to every block in tests.
+
+### H12 — No weak subjectivity or state sync
+New nodes replay from genesis, and sync trusts whatever chain carries valid certificates from keys that may have unbonded long ago. That leaves room for long-range attacks. **Fix:** a trusted checkpoint `(height, hash)` in config, state-sync snapshots, and an unbonding period longer than the trusting period.
+
+---
+
+## 3. Medium & Low
+
+**Medium**
+- `node/src/evm_store.rs:100-130`: `let _ =` swallows write errors. `U256 → u128` uses `unwrap_or(u128::MAX)`, which saturates silently instead of failing. Zero storage values are written rather than deleted, which bloats state. Store errors in a cell and fail the block.
+- `main.rs:~1360-1400`: errors from governance, runtime upgrades and the treasury are only logged with `warn!`. A non-deterministic failure on one node shows up as a state-root mismatch at the next block. Fail closed.
+- Runtime upgrades never change behaviour: `spec_version` is never read by execution. `load_or_init` re-seeds state if parsing fails, inside consensus. Build an upgrade plan modelled on Cosmos `x/upgrade`: halt at the planned height if the binary doesn't know the plan, and gate code by `height >= FORK_N`.
+- Mempool: eviction drains and rebuilds the heap on every insert when full (CPU DoS). It dedupes by signature instead of hash, has no TTL, no replace-by-fee, and orders by declared tip rather than the effective tip.
+- The proposer schedule is fully predictable (`hash(height‖round)`), so attackers can target upcoming proposers. Use sentries, or mix the last-commit hash into the seed.
+- RocksDB `write_batch` uses default WriteOptions (no sync). `set_max_total_wal_size(max_db_size_mb)` is misconfigured. State is never pruned; only blocks and receipts are.
+- Blocks and transactions use `serde_json` on the wire and on disk: 2–3× the size, slower to decode, and a canonicalization hazard. Switch to borsh or SSZ before genesis.
+- `ed25519_dalek::verify` → use `verify_strict` for consensus (rejects small-order keys). `verify_batch` is a sequential loop despite its name.
+- Metrics are gauges only. Add histograms for apply, validate and produce time, rounds per height, vote latency, and proposal rejections by reason. `validator_stake_total` is `u64` and truncates `u128` stake. There are no tracing spans or OpenTelemetry.
+- `common/src/merkle.rs` has no leaf/node domain separation and duplicates the last leaf (the CVE-2012-2459 pattern). It isn't used for blocks today; delete it or fix it.
+- Consensus messages are rate-limited per *relaying* peer, so honest relays get dropped under load. Rate-limit per validator key instead.
+
+**Low**
+- `GenesisValidator.commission_rate: f64`. The doc comment says the transport is mplex, but it is yamux. 150 lines of commented-out code in `crypto.rs`. The timeout poll runs every 1 ms. `lockedTokens` is never decremented. `BlockProducer.validator_address` is dead code. The docs (`FEATURES*.md`, `CAPABILITIES.md`) claim more than the code delivers.
+
+---
+
+## 4. Pre-Mainnet Checklist
+
+**Protocol and format freeze (hard-fork class, must land before genesis)**
+1. Numeric chain_id plus genesis hash bound into every signing domain (C1, H5).
+2. `value: u128`, a `timestamp` in `Header`, validated `gas_used`, and a binary canonical encoding (H10, C4, H11, M).
+3. Charge fees for every included transaction and consume the nonce on failure. Integer EIP-1559. A total-supply invariant (C3, H11).
+4. Admission checks: gas_limit bounds, balance, nonce window; `continue` instead of `break` (C2).
+5. Reject duplicate or already-included transaction hashes (H1).
+6. Pin the revm `SpecId`, set the block env, add fork-height gating (C4, M).
+7. Make the WASM engine deterministic and resource-limited, or remove WASM (H2).
+8. Tendermint `valid_round`/POL rules plus proposal-equivocation evidence, or adopt CometBFT/malachite (H7).
+
+**Tests that must exist and pass**
+- Property tests: supply invariant; a state root identical across 2 independent executions; receipts never overwritten.
+- `cargo fuzz` in CI (nightly, more than 1h per target) on: tx decode/validate, block validate, `apply_state_transition`, the WASM executor, and the gossip decoders. The existing fuzz targets never run in CI.
+- Adversarial multi-node sims (extend `consensus/tests/multi_node_sim.rs`): Byzantine proposer equivocation, split votes with locks across rounds, partitions with heal, 1/3 offline, clock skew, and a long-range sync from an attacker's fork.
+- Chaos: kill -9 at random points during apply, then verify recovery. Fill the disk. Corrupt the BFT state file and check the node refuses to start.
+- Cross-arch determinism: run the same block corpus on x86_64 and aarch64 and compare state roots.
+- Load tests at target TPS with mempool flooding from 10k fresh keys and gas_limit edge cases.
+- Formal model check of the consensus state machine (Quint/TLA+).
+
+**Operations**
+- External audits: consensus plus execution (one firm) and Bridge.sol plus relayer (one firm), then a public bug bounty.
+- Bridge: Safe multisig, timelock, pause guardian, rate limits, monitoring of relayer liveness and mint/lock parity.
+- Validators: sentry topology, persistent node keys, a remote signer, and runbooks for halt, restart, upgrade and rollback.
+- Upgrade dry-run on a public testnet: a scheduled height-gated upgrade with mixed binary versions.
+- `cargo audit` and `cargo deny` in CI. Reproducible release builds. Signed binaries.
+- Grafana alerts: no finalized block for N seconds, rounds > 2, state-root mismatch, peers < X, mempool saturation.
+
+---
+
+## Proposed remediation order (if you want me to start fixing)
+
+Phase A covers the cheap, isolated, highest-value fixes. **Status: all six are written, compiled, and their unit tests pass** (174 tests in common, execution, mempool, network and node). Not yet exercised on a live multi-node network.
+
+1. **C2 (written):** `mempool::validate_transaction` rejects `gas_limit` outside `[21_000, max_gas_per_tx]` (the new `MempoolConfig::max_gas_per_tx`, set from the block gas limit). `BlockProducer::produce_block` now skips a tx that doesn't fit, along with that sender's later txs, instead of stopping, and uses `checked_add`.
+2. **C1/H5 (written):** new `network.numeric_chain_id`. Startup fails if neither it nor a numeric `chain_id` is set (`NetworkConfig::resolve_chain_id`). All node configs and setup scripts set `numeric_chain_id = 1`, which keeps the current devnet ID. revm `cfg.chain_id` is set. Vote and proposal signing bytes are now `NEBULA_VOTE_V2` / `NEBULA_PROPOSAL_V2` plus the chain ID (`common::consensus_types::set_consensus_chain_id`). **Changing the vote format breaks existing devnet data, so wipe node data dirs.**
+3. **H1 (written):** `validate_block` rejects a tx that appears twice in a block, and `execute_and_commit` never overwrites an existing receipt.
+4. **H6 (written):** `load_bft_state` fails startup if the file exists but is unreadable, and `persist_bft_state` fsyncs the parent directory.
+5. **H3 (written, partial):** new `NetworkCommand::SetValidatorSet`. Gossip rejects votes and proposals signed by non-validator keys. It is sent at startup, after each finalized block and after sync. Peer scoring, a persistent node key and IP limits are still open.
+6. **H4 (written):** `handle_block_request` runs on `spawn_blocking`, and `limit` is clamped to `1..=SYNC_BATCH_SIZE`. Per-peer request rate limiting is still open.
+
+**C3 + H11 (written, compiled; updated tests not yet re-run):** every included tx pays intrinsic gas (21,000 + 16/4 per payload byte) at `min(max_fee, base_fee + tip)` and always consumes its nonce, even on failure. The base fee is burned (10% to the treasury), and the tip goes to the proposer (revm coinbase for EVM). The "20% of fees" proposer mint and the treasury mint from nothing are removed. `header.gas_used` = sum of gas limits, validated. Integer EIP-1559 base fee. Pool admission checks nonce (≤100 ahead) and `balance ≥ value + gas_limit·max_fee`. Clients compute the gas limit from the payload. **Requires a data wipe and funded bridge relayer accounts.**
+
+Phase B changes the protocol format: `u128` value, header timestamp, the fee/gas model, the EVM block env. It needs design sign-off.
+
+Phase C is bridge contract hardening and a redesign of the Nebula→ETH unlock flow.
+
+## Verification
+- `cargo test --workspace` and `cargo clippy --all-targets -- -D warnings` after each fix.
+- A new regression test for each finding, for example:
+  - a tx with `gas_limit = max+1` is rejected, and a block still includes other txs;
+  - a non-numeric chain_id makes startup fail;
+  - a duplicate tx in a block makes `validate_block` return `Err`;
+  - a corrupt `bft_state.json` makes startup fail;
+  - a vote from a non-validator gets `Reject`.
+- Run `consensus/tests/multi_node_sim.rs` and the 4-validator docker devnet (`./start-all.sh`), and confirm blocks keep finalizing while the gas-limit attack tx sits in the mempool.

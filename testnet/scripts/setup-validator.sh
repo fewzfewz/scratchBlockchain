@@ -14,6 +14,7 @@ fi
 
 # Configuration
 CHAIN_ID="modular-testnet-1"
+NUMERIC_CHAIN_ID=1
 NODE_DIR="$HOME/.modular"
 GENESIS_URL="https://raw.githubusercontent.com/modular-blockchain/testnet/main/genesis.json"
 
@@ -66,6 +67,7 @@ echo "Step 6: Creating configuration..."
 cat > $NODE_DIR/config.toml << EOF
 [network]
 chain_id = "$CHAIN_ID"
+numeric_chain_id = $NUMERIC_CHAIN_ID
 p2p_port = 26656
 rpc_port = 26657
 bootstrap_nodes = [

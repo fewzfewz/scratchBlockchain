@@ -45,6 +45,7 @@ echo '{"secret_key": "98173297e4f994b25bbf0386ad460102d18d504fd6e6836a03168bf175
 cat > configs/genesis.toml << 'EOF'
 [chain]
 chain_id = "modular-testnet-1"
+numeric_chain_id = 1
 timestamp = 1700000000
 initial_height = 0
 
@@ -114,6 +115,7 @@ echo -e "${BLUE}Step 2: Creating validator configurations...${NC}"
 cat > configs/validator1.toml << 'EOF'
 [network]
 chain_id = "modular-testnet-1"
+numeric_chain_id = 1
 p2p_port = 26656
 rpc_port = 26657
 bootstrap_nodes = []
@@ -145,6 +147,7 @@ EOF
 cat > configs/validator2.toml << 'EOF'
 [network]
 chain_id = "modular-testnet-1"
+numeric_chain_id = 1
 p2p_port = 26656
 rpc_port = 26657
 bootstrap_nodes = ["validator1:26656"]
@@ -176,6 +179,7 @@ EOF
 cat > configs/validator3.toml << 'EOF'
 [network]
 chain_id = "modular-testnet-1"
+numeric_chain_id = 1
 p2p_port = 26656
 rpc_port = 26657
 bootstrap_nodes = ["validator1:26656"]
@@ -207,6 +211,7 @@ EOF
 cat > configs/validator4.toml << 'EOF'
 [network]
 chain_id = "modular-testnet-1"
+numeric_chain_id = 1
 p2p_port = 26656
 rpc_port = 26657
 bootstrap_nodes = ["validator1:26656", "validator2:26656", "validator3:26656"]
@@ -238,6 +243,7 @@ EOF
 cat > configs/rpc1.toml << 'EOF'
 [network]
 chain_id = "modular-testnet-1"
+numeric_chain_id = 1
 p2p_port = 26656
 rpc_port = 26657
 bootstrap_nodes = ["validator1:26656", "validator2:26656"]
@@ -266,6 +272,7 @@ EOF
 cat > configs/rpc2.toml << 'EOF'
 [network]
 chain_id = "modular-testnet-1"
+numeric_chain_id = 1
 p2p_port = 26656
 rpc_port = 26657
 bootstrap_nodes = ["validator1:26656", "validator2:26656"]

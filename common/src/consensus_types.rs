@@ -4,10 +4,37 @@ use std::collections::HashSet;
 
 /// Domain tags so a vote signature can never be replayed as a proposal (or a
 /// transaction / header) signature, and to version the encodings.
-pub const VOTE_DOMAIN: &[u8] = b"NEBULA_VOTE_V1";
-pub const PROPOSAL_DOMAIN: &[u8] = b"NEBULA_PROPOSAL_V1";
+///
+/// V2 adds the chain ID after the domain tag, so a vote or proposal signed on
+/// one network (a testnet) is not valid on another (mainnet). Without it, a
+/// validator reusing its key on two networks could be slashed on one with a
+/// pair of votes taken from both.
+pub const VOTE_DOMAIN: &[u8] = b"NEBULA_VOTE_V2";
+pub const PROPOSAL_DOMAIN: &[u8] = b"NEBULA_PROPOSAL_V2";
 pub const COMMIT_DOMAIN: &[u8] = b"NEBULA_COMMIT_V1";
 pub const VALIDATOR_SET_DOMAIN: &[u8] = b"NEBULA_VALSET_V1";
+
+static CONSENSUS_CHAIN_ID: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+
+/// Fix the chain ID signed into votes and proposals for this process. The
+/// node calls it once at startup, before any consensus message is signed or
+/// verified. Setting a different value later is an error.
+pub fn set_consensus_chain_id(chain_id: u64) -> Result<(), String> {
+    let set = *CONSENSUS_CHAIN_ID.get_or_init(|| chain_id);
+    if set == chain_id {
+        Ok(())
+    } else {
+        Err(format!(
+            "consensus chain ID already set to {}, cannot change it to {}",
+            set, chain_id
+        ))
+    }
+}
+
+/// The chain ID bound into consensus signatures (0 until set, e.g. in tests).
+pub fn consensus_chain_id() -> u64 {
+    CONSENSUS_CHAIN_ID.get().copied().unwrap_or(0)
+}
 
 /// BFT quorum: strictly more than two thirds of the total stake.
 ///
@@ -85,8 +112,9 @@ pub struct Vote {
 impl Vote {
     /// Canonical bytes the voter signs (domain-separated, nil vs. block tagged).
     pub fn signing_bytes(&self) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(VOTE_DOMAIN.len() + 96);
+        let mut bytes = Vec::with_capacity(VOTE_DOMAIN.len() + 104);
         bytes.extend_from_slice(VOTE_DOMAIN);
+        bytes.extend_from_slice(&consensus_chain_id().to_le_bytes());
         bytes.extend_from_slice(&self.height.to_le_bytes());
         bytes.extend_from_slice(&self.round.to_le_bytes());
         bytes.push(self.step as u8);
@@ -119,8 +147,9 @@ pub struct Proposal {
 impl Proposal {
     /// Canonical bytes the proposer signs.
     pub fn signing_bytes(&self) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(PROPOSAL_DOMAIN.len() + 96);
+        let mut bytes = Vec::with_capacity(PROPOSAL_DOMAIN.len() + 104);
         bytes.extend_from_slice(PROPOSAL_DOMAIN);
+        bytes.extend_from_slice(&consensus_chain_id().to_le_bytes());
         bytes.extend_from_slice(&self.height.to_le_bytes());
         bytes.extend_from_slice(&self.round.to_le_bytes());
         bytes.extend_from_slice(&self.block.hash());

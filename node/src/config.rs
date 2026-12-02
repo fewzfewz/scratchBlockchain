@@ -50,11 +50,36 @@ pub struct NodeConfig {
     pub security: SecurityConfig,
 }
 
+impl NetworkConfig {
+    /// The numeric chain ID: `numeric_chain_id`, else `chain_id` parsed as a
+    /// number. There is no default; a node must not guess its chain.
+    pub fn resolve_chain_id(&self) -> Result<u64, String> {
+        if let Some(id) = self.numeric_chain_id {
+            return Ok(id);
+        }
+        self.chain_id.trim().parse::<u64>().map_err(|_| {
+            format!(
+                "network.chain_id \"{}\" is not numeric and network.numeric_chain_id is not \
+                 set. Set numeric_chain_id to this network's unique chain ID.",
+                self.chain_id
+            )
+        })
+    }
+}
+
 /// Network-layer configuration
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct NetworkConfig {
     /// Chain identifier (prevents cross-chain replay attacks)
     pub chain_id: String,
+
+    /// Numeric chain ID signed into every transaction, consensus vote and
+    /// proposal, and returned by the EVM `CHAINID` opcode. Required unless
+    /// `chain_id` itself is a number: a non-numeric `chain_id` used to fall
+    /// back to 1 silently, so every network shared one ID and signatures
+    /// replayed between them. Each network must use its own value.
+    #[serde(default)]
+    pub numeric_chain_id: Option<u64>,
 
     /// P2P listening port (default: 9000)
     #[serde(default = "default_p2p_port")]
@@ -492,6 +517,7 @@ impl NodeConfig {
         Self {
             network: NetworkConfig {
                 chain_id: "dev-1".to_string(),
+                numeric_chain_id: Some(1),
                 p2p_port: 9000,
                 rpc_port: 9933,
                 ws_port: 9944,
@@ -629,5 +655,17 @@ mod tests {
         let result = NodeConfig::load(&config_path);
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("P2P port"));
+    }
+
+    #[test]
+    fn chain_id_must_be_explicit() {
+        let mut net = NodeConfig::default_for_development().network;
+        net.numeric_chain_id = None;
+        net.chain_id = "modular-testnet-1".into();
+        assert!(net.resolve_chain_id().is_err(), "no silent fallback to 1");
+        net.chain_id = "4242".into();
+        assert_eq!(net.resolve_chain_id().unwrap(), 4242);
+        net.numeric_chain_id = Some(7);
+        assert_eq!(net.resolve_chain_id().unwrap(), 7);
     }
 }
