@@ -3,7 +3,7 @@ import { Link } from 'react-router-dom'
 import nacl from 'tweetnacl'
 import { Wallet, Key, Eye, EyeOff, Copy, RefreshCw, Trash2, Send, Settings, Sliders, Droplets, Plus, History, ArrowRight, Link2, GitBranch } from 'lucide-react'
 import { Page, PageHeader, Card, Field, Button, Notice, LiveBadge, Badge, EmptyState, Modal, inputClass, buttonClass } from '../components/ui.jsx'
-import { getApiUrl, signTx, txHash } from '../lib/chain.js'
+import { getApiUrl, signTx, txHash, toWei } from '../lib/chain.js'
 import { connectMetaMask, addAndSwitchNebulaChain } from '../lib/ethereum.js'
 
 const toHex = (buf) => Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, '0')).join('')
@@ -299,7 +299,7 @@ export default function WalletPage() {
   }
 
   const createTx = (to, amt, nonceVal) => {
-    const amountInWei = Math.floor(parseFloat(amt) * 1e18)
+    const amountInWei = toWei(amt)
     return {
       sender: Array.from(fromHex(address.replace(/^0x/, ''))),
       to: Array.from(fromHex(to.replace('0x', ''))),

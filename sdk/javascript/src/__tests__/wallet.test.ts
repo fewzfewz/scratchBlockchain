@@ -38,7 +38,7 @@ describe("Wallet", () => {
 
     expect(tx.sender).toBe(wallet.address);
     expect(tx.signature).toMatch(/^0x[a-f0-9]{128}$/);
-    expect(tx.value).toBe(1000);
+    expect(tx.value).toBe("1000");
     expect(tx.nonce).toBe(0);
     expect(tx.payload).toBe("0x");
     expect(tx.to).toBe("0x1234567890abcdef1234567890abcdef12345678");

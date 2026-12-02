@@ -179,6 +179,10 @@ Phase A covers the cheap, isolated, highest-value fixes. **Status: all six are w
 
 **C3 + H11 (written, compiled; updated tests not yet re-run):** every included tx pays intrinsic gas (21,000 + 16/4 per payload byte) at `min(max_fee, base_fee + tip)` and always consumes its nonce, even on failure. The base fee is burned (10% to the treasury), and the tip goes to the proposer (revm coinbase for EVM). The "20% of fees" proposer mint and the treasury mint from nothing are removed. `header.gas_used` = sum of gas limits, validated. Integer EIP-1559 base fee. Pool admission checks nonce (≤100 ahead) and `balance ≥ value + gas_limit·max_fee`. Clients compute the gas limit from the payload. **Requires a data wipe and funded bridge relayer accounts.**
 
+**H10 + C4 (written, not compiled):** `Transaction.value` is a `u128` (was `u64`, capping a transfer at ~18.4 tokens), serialized as a decimal string (accepts numbers too); tx hash domain `NEBULA_TX_V2` hashes it as 16 LE bytes; all signers updated (SDK, frontend, Python SDK, test scripts). MEV encryption uses the wire codec instead of bincode. Header gains `timestamp` (`NEBULA_HEADER_V2`): proposer sets wall-clock seconds, never below the parent's, at most 15 s ahead of a validator's clock. The EVM gets number, timestamp, base fee, gas limit, coinbase (proposer) and prevrandao (parent hash: not random), and its spec is pinned to `CANCUN`.
+
+**Decisions:** **WASM removed** (H2 closed): executor, `wasmtime`, registry, `/deploy_wasm`, `/call_wasm`, `/wasm/contracts`, frontend page; the pool rejects `WASM:` payloads. **Consensus: keep the custom BFT engine and fix H7** (`valid_round`/POL rules, proposal-equivocation evidence, multi-node tests) rather than migrate to CometBFT.
+
 Phase B changes the protocol format: `u128` value, header timestamp, the fee/gas model, the EVM block env. It needs design sign-off.
 
 Phase C is bridge contract hardening and a redesign of the Nebula→ETH unlock flow.

@@ -13,6 +13,16 @@ function uint64LE(value: number | bigint): Uint8Array {
   return new Uint8Array(buf);
 }
 
+/** 16-byte little-endian u128 (tx `value`, in wei). */
+function uint128LE(value: number | bigint | string): Uint8Array {
+  const n = BigInt(value);
+  const buf = new ArrayBuffer(16);
+  const view = new DataView(buf);
+  view.setBigUint64(0, n & 0xffffffffffffffffn, true);
+  view.setBigUint64(8, n >> 64n, true);
+  return new Uint8Array(buf);
+}
+
 function concatBytes(parts: Uint8Array[]): Uint8Array {
   const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
   let offset = 0;
@@ -23,7 +33,7 @@ function concatBytes(parts: Uint8Array[]): Uint8Array {
   return out;
 }
 
-const TX_DOMAIN = new TextEncoder().encode("NEBULA_TX_V1");
+const TX_DOMAIN = new TextEncoder().encode("NEBULA_TX_V2");
 
 /**
  * Bytes whose SHA-256 is signed — must match Rust `Transaction::hash`
@@ -50,7 +60,7 @@ export function transactionSigningBytes(tx: {
   maxPriorityFeePerGas: number;
   chainId: number | null;
   to: Uint8Array | null;
-  value: number;
+  value: number | bigint | string;
 }): Uint8Array {
   return concatBytes([
     TX_DOMAIN,
@@ -64,7 +74,7 @@ export function transactionSigningBytes(tx: {
     uint64LE(tx.maxPriorityFeePerGas),
     tx.chainId !== null ? concatBytes([Uint8Array.of(1), uint64LE(tx.chainId)]) : Uint8Array.of(0),
     tx.to !== null ? concatBytes([Uint8Array.of(1), tx.to]) : Uint8Array.of(0),
-    uint64LE(tx.value),
+    uint128LE(tx.value),
   ]);
 }
 
@@ -128,7 +138,8 @@ export class Wallet {
     // The node requires a chain ID (replay protection); default to the devnet's.
     const chainId = tx.chainId ?? 1;
     const to = tx.to ?? null;
-    const value = Number(tx.value ?? 0);
+    // Wei as a decimal string: exact for any u128 amount.
+    const value = BigInt(tx.value ?? 0).toString();
 
     const senderBytes = hexToBytes(sender.startsWith("0x") ? sender.slice(2) : sender);
     const pubKeyBytes = hexToBytes(this.publicKey);

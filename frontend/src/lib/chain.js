@@ -157,6 +157,16 @@ const u64le = (v) => {
   return b
 }
 
+/** 16-byte little-endian u128 (tx `value`, in wei). */
+const u128le = (v) => {
+  const n = BigInt(v)
+  const b = new Uint8Array(16)
+  const view = new DataView(b.buffer)
+  view.setBigUint64(0, n & 0xffffffffffffffffn, true)
+  view.setBigUint64(8, n >> 64n, true)
+  return b
+}
+
 const concatBytes = (parts) => {
   const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0))
   let off = 0
@@ -167,7 +177,7 @@ const concatBytes = (parts) => {
   return out
 }
 
-const TX_DOMAIN = new TextEncoder().encode('NEBULA_TX_V1')
+const TX_DOMAIN = new TextEncoder().encode('NEBULA_TX_V2')
 
 /**
  * Canonical tx hash — must match Rust `Transaction::hash` (common/src/types.rs):
@@ -189,7 +199,7 @@ export async function txHash(tx) {
       u64le(tx.max_priority_fee_per_gas),
       tx.chain_id != null ? concatBytes([Uint8Array.of(1), u64le(tx.chain_id)]) : Uint8Array.of(0),
       hasTo ? concatBytes([Uint8Array.of(1), new Uint8Array(tx.to.slice(0, 20))]) : Uint8Array.of(0),
-      u64le(tx.value),
+      u128le(tx.value),
     ]),
   )
 }
@@ -232,6 +242,18 @@ export async function submitDeployTx(tx) {
  * Intrinsic gas the node charges every transaction (21000 + 16 per non-zero
  * and 4 per zero payload byte). A gas limit below it is rejected.
  */
+/**
+ * Exact token amount (decimal string, 18 decimals) to wei, as a decimal
+ * string. Floats lose precision past ~9e15 wei, so never use parseFloat.
+ */
+export function toWei(amount) {
+  const s = String(amount).trim()
+  if (!/^\d*\.?\d*$/.test(s) || s === '' || s === '.') throw new Error(`Invalid amount: ${amount}`)
+  const [whole, frac = ''] = s.split('.')
+  if (frac.length > 18) throw new Error('At most 18 decimal places')
+  return (BigInt(whole || '0') * 10n ** 18n + BigInt((frac + '0'.repeat(18)).slice(0, 18))).toString()
+}
+
 export function intrinsicGas(payload) {
   let gas = 21000;
   for (const b of payload) gas += b === 0 ? 4 : 16;
@@ -247,7 +269,8 @@ export async function buildSignedTx({ from, to, valueWei, payload = [], gasLimit
     sender: Array.from(fromHex(from.replace(/^0x/, ''))),
     to: to ? Array.from(fromHex(to.replace(/^0x/, ''))) : null,
     nonce,
-    value: Number(valueWei),
+    // Decimal string: exact for any u128 amount (JS numbers are not).
+    value: BigInt(valueWei).toString(),
     gas_limit: gasLimit ?? intrinsicGas(bytes),
     max_fee_per_gas: 1e9,
     max_priority_fee_per_gas: 1e9,
@@ -451,35 +474,6 @@ export function ammQuoteAmountOut(reserveIn, reserveOut, amountIn, feeBps = 30) 
   const feeDenom = 10000n - BigInt(feeBps)
   const amountInWithFee = (ain * feeDenom) / 10000n
   return (amountInWithFee * rout) / (rin + amountInWithFee)
-}
-
-export async function listWasmContracts() {
-  const r = await window.fetch(`${getApiUrl()}/wasm/contracts`)
-  if (!r.ok) throw new Error(await r.text())
-  const d = await r.json()
-  return d.contracts || []
-}
-
-export async function deployWasm(name, wasmBase64) {
-  const r = await window.fetch(`${getApiUrl()}/deploy_wasm`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ name, wasm: wasmBase64 }),
-  })
-  const d = await r.json()
-  if (d.status !== 'success') throw new Error(d.error || 'deploy failed')
-  return d
-}
-
-export async function callWasm(name, func, arg = 0) {
-  const r = await window.fetch(`${getApiUrl()}/call_wasm`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ name, func, arg }),
-  })
-  const d = await r.json()
-  if (d.status !== 'success') throw new Error(d.error || 'call failed')
-  return d
 }
 
 export async function submitUserOperation(op) {

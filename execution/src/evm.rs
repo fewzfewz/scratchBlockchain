@@ -325,12 +325,28 @@ pub struct EvmExecutor {
     block: BlockParams,
 }
 
-/// The part of revm's block environment the node sets per block.
+/// EVM rules in force. Pinned: revm's default (`LATEST`) follows whatever
+/// the revm version in Cargo.lock implements, so a dependency upgrade could
+/// change execution and fork the chain. Changing this is a hard fork.
+pub const EVM_SPEC: revm::primitives::SpecId = revm::primitives::SpecId::CANCUN;
+
+/// The block environment the node sets for each block (C4: revm used to run
+/// every transaction at timestamp 1, block 0, coinbase 0x0).
 #[derive(Debug, Clone, Copy, Default)]
-struct BlockParams {
-    number: u64,
-    base_fee: u64,
-    coinbase: Address,
+pub struct BlockParams {
+    /// Block height (`NUMBER`).
+    pub number: u64,
+    /// Header timestamp, UNIX seconds (`TIMESTAMP`). 0: revm's default.
+    pub timestamp: u64,
+    /// Base fee per gas (`BASEFEE`); burned by every EVM transaction.
+    pub base_fee: u64,
+    /// Block gas limit (`GASLIMIT`). 0: unlimited (revm's default).
+    pub gas_limit: u64,
+    /// Receives the tips (`COINBASE`): the block's proposer.
+    pub coinbase: Address,
+    /// `PREVRANDAO`. The node sets the parent hash: deterministic and known
+    /// in advance, so contracts must not use it as randomness.
+    pub prevrandao: [u8; 32],
 }
 
 impl EvmExecutor {
@@ -351,15 +367,9 @@ impl EvmExecutor {
         self.chain_id
     }
 
-    /// Set the block being executed: its height, base fee (burned by every
-    /// EVM transaction) and coinbase (receives the tips; the proposer). With
-    /// the revm default of coinbase 0x0, all EVM fees were sent to 0x0.
-    pub fn set_block_env(&mut self, number: u64, base_fee: u64, coinbase: Address) {
-        self.block = BlockParams {
-            number,
-            base_fee,
-            coinbase,
-        };
+    /// Set the block being executed (see [`BlockParams`]).
+    pub fn set_block_env(&mut self, block: BlockParams) {
+        self.block = block;
     }
 
     pub fn set_block_hash_provider<F>(&mut self, provider: F)
@@ -442,9 +452,17 @@ impl EvmExecutor {
         evm.env.tx.gas_limit = tx.gas_limit;
         evm.env.tx.gas_price = tx.gas_price;
         evm.env.tx.gas_priority_fee = tx.gas_priority_fee;
+        evm.env.cfg.spec_id = EVM_SPEC;
         evm.env.block.number = U256::from(self.block.number);
         evm.env.block.basefee = U256::from(self.block.base_fee);
         evm.env.block.coinbase = self.block.coinbase;
+        evm.env.block.prevrandao = Some(revm::primitives::B256::from(self.block.prevrandao));
+        if self.block.timestamp > 0 {
+            evm.env.block.timestamp = U256::from(self.block.timestamp);
+        }
+        if self.block.gas_limit > 0 {
+            evm.env.block.gas_limit = U256::from(self.block.gas_limit);
+        }
         evm.env.tx.nonce = Some(tx.nonce); // FIX: Set nonce
         evm.env.tx.chain_id = Some(tx.chain_id); // FIX: Set chain ID
 
@@ -555,6 +573,7 @@ impl EvmExecutor {
         evm.env.tx.chain_id = None;
         evm.env.cfg.disable_balance_check = true;
         evm.env.cfg.disable_base_fee = true;
+        evm.env.cfg.spec_id = EVM_SPEC;
         // Same CHAINID as real execution (the node fixes it at startup).
         let chain_id = common::consensus_types::consensus_chain_id();
         if chain_id != 0 {

@@ -63,7 +63,7 @@ impl TxPool {
             ));
         }
         let cost = (tx.gas_limit as u128 * tx.max_fee_per_gas as u128)
-            .saturating_add(tx.value as u128);
+            .saturating_add(tx.value);
         if balance < cost {
             return Err(format!(
                 "Insufficient balance: need {} (value + gas limit × max fee), have {}",
@@ -74,6 +74,11 @@ impl TxPool {
     }
 
     pub fn add_transaction(&self, tx: Transaction) -> Result<(), String> {
+        // WASM contracts were removed before mainnet (unmetered, no memory
+        // limits). Say so, rather than run the payload as EVM init code.
+        if tx.payload.starts_with(b"WASM:") || tx.payload.starts_with(b"WASMDEPLOY:") {
+            return Err("WASM contracts are not supported; deploy an EVM contract instead".into());
+        }
         self.check_account(&tx)?;
         self.mev
             .lock()

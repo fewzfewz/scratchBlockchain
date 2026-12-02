@@ -61,7 +61,7 @@ impl TransactionValidator {
         }
 
         // 5. Balance validation
-        let max_cost = (tx.gas_limit * tx.max_fee_per_gas + tx.value) as u128;
+        let max_cost = (tx.gas_limit as u128 * tx.max_fee_per_gas as u128).saturating_add(tx.value);
         if account.balance < max_cost {
             return Err(anyhow!(
                 "Insufficient balance: has {}, needs {}",
@@ -289,7 +289,7 @@ mod tests {
             max_priority_fee_per_gas: max_fee / 10,
             chain_id: Some(1),
             to: Some([2; 20]),
-            value,
+            value: value.into(),
         }
     }
 

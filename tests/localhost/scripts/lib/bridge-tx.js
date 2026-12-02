@@ -28,7 +28,7 @@ async function submitLockTx(wallet, ethRecipient, amountWei) {
     sender: Array.from(fromHex(wallet.address.replace('0x', ''))),
     to: Array.from(fromHex(vault.replace('0x', ''))),
     nonce,
-    value: Number(amountWei),
+    value: BigInt(amountWei).toString(),
     gas_limit: 120000,
     max_fee_per_gas: 1e9,
     max_priority_fee_per_gas: 1e9,

@@ -3,7 +3,7 @@ import { Routes, Route, NavLink, Link, useLocation } from 'react-router-dom'
 import {
   Wallet, Droplets, Compass, BookOpen, ChevronDown, FileCode, Vote, ExternalLink,
   Github, Sun, Moon, Menu, X, FileJson, Rocket, Shield, History, Layers, GitBranch,
-  Cpu, Zap, Image, Package, Plus,
+  Zap, Image, Package, Plus,
 } from 'lucide-react'
 import { useTheme } from './ThemeContext.jsx'
 import { getApiUrl, walletAddress, weiToNbl, shorten } from './lib/chain.js'
@@ -24,7 +24,6 @@ const DeFiPage = lazy(() => import('./pages/DeFiPage.jsx'))
 const ContractInteractPage = lazy(() => import('./pages/ContractInteractPage.jsx'))
 const BridgePage = lazy(() => import('./pages/BridgePage.jsx'))
 const NftPage = lazy(() => import('./pages/NftPage.jsx'))
-const WasmPage = lazy(() => import('./pages/WasmPage.jsx'))
 const AdvancedPage = lazy(() => import('./pages/AdvancedPage.jsx'))
 const ApiDocs = lazy(() => import('./pages/ApiDocs.jsx'))
 
@@ -43,7 +42,6 @@ export const NAV_GROUPS = [
       { to: '/deploy', icon: Rocket, label: 'Deploy', desc: 'Ship an ERC20 or ERC721' },
       { to: '/contracts', icon: FileCode, label: 'Contracts', desc: 'Read and write contracts' },
       { to: '/nft', icon: Image, label: 'NFT', desc: 'Mint and browse tokens' },
-      { to: '/wasm', icon: Cpu, label: 'WASM', desc: 'Deploy and call modules' },
       { to: '/advanced', icon: Zap, label: 'Advanced', desc: 'Account abstraction, MEV' },
     ],
   },
@@ -311,7 +309,7 @@ function Footer() {
         <div className="lg:col-span-2">
           <Logo />
           <p className="mt-3 text-sm text-slate-500 max-w-xs">
-            A modular Rust blockchain: BFT consensus, EVM and WASM execution, and a relayer-secured Ethereum bridge.
+            A modular Rust blockchain: BFT consensus, EVM execution, and a relayer-secured Ethereum bridge.
           </p>
           <a href={GITHUB_URL} target="_blank" rel="noopener noreferrer"
             className="mt-4 inline-flex items-center gap-2 text-sm text-slate-500 hover:text-slate-900 dark:hover:text-white transition-colors">
@@ -366,7 +364,6 @@ export default function App() {
             <Route path="/contracts" element={<ContractInteractPage />} />
             <Route path="/defi" element={<DeFiPage />} />
             <Route path="/bridge" element={<BridgePage />} />
-            <Route path="/wasm" element={<WasmPage />} />
             <Route path="/advanced" element={<AdvancedPage />} />
             <Route path="/nft" element={<NftPage />} />
             <Route path="/faucet" element={<FaucetPage />} />

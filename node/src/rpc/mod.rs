@@ -507,33 +507,6 @@ impl RpcServer {
                 },
             );
 
-        // POST /deploy_wasm — deploy a WASM contract module
-        let deploy_wasm = warp::path("deploy_wasm")
-            .and(dev.clone())
-            .and(with_rate_limit.clone())
-            .and(warp::post())
-            .and(body_limit)
-            .and(warp::body::json())
-            .and(with_dev_signer.clone())
-            .and_then(
-                |_, req: DeployWasmRequest, signer: Option<Arc<DevSigner>>| async move {
-                    handle_deploy_wasm(req, signer).await
-                },
-            );
-
-        // POST /call_wasm — call a deployed WASM contract
-        let call_wasm = warp::path("call_wasm")
-            .and(with_rate_limit.clone())
-            .and(warp::post())
-            .and(body_limit)
-            .and(warp::body::json())
-            .and(with_arc(chain_store.clone()))
-            .and_then(
-                |_, req: CallWasmRequest, chain_store: Arc<ChainStore>| async move {
-                    handle_call_wasm(req, chain_store).await
-                },
-            );
-
         // POST /call_contract — read-only EVM call (eth_call equivalent)
         let call_contract = warp::path("call_contract")
             .and(with_rate_limit.clone())
@@ -663,15 +636,6 @@ impl RpcServer {
                 },
             );
 
-        // GET /wasm/contracts — list deployed WASM contracts
-        let wasm_contracts = warp::path!("wasm" / "contracts")
-            .and(with_rate_limit.clone())
-            .and(warp::get())
-            .and(with_arc(chain_store.clone()))
-            .and_then(|_, chain_store: Arc<ChainStore>| async move {
-                handle_list_wasm(chain_store).await
-            });
-
         // ====================================================================
         // Combine Routes with CORS
         // ====================================================================
@@ -716,9 +680,6 @@ impl RpcServer {
             .or(runtime_propose)
             .or(runtime_approve)
             .or(faucet_request)
-            .or(deploy_wasm)
-            .or(call_wasm)
-            .or(wasm_contracts)
             .or(metrics_route)
             .or(health)
             .or(connect_peer)

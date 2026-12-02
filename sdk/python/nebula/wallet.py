@@ -17,7 +17,7 @@ except ImportError as exc:  # pragma: no cover
 from nebula.client import NebulaClient
 
 
-TX_DOMAIN = b"NEBULA_TX_V1"
+TX_DOMAIN = b"NEBULA_TX_V2"
 
 
 def _sha256(data: bytes) -> bytes:
@@ -62,7 +62,8 @@ class Wallet:
         parts.append(b"\x01" + u64(chain_id) if chain_id is not None else b"\x00")
         to = tx.get("to")
         parts.append(b"\x01" + bytes(to[:20]) if to else b"\x00")
-        parts.append(u64(tx.get("value", 0)))
+        # value is a u128: 16 little-endian bytes.
+        parts.append(int(tx.get("value", 0)).to_bytes(16, "little"))
         return _sha256(b"".join(parts))
 
     def sign_tx(self, tx: dict[str, Any]) -> dict[str, Any]:
@@ -112,7 +113,7 @@ class Wallet:
         tx = {
             "sender": list(sender),
             "nonce": nonce,
-            "value": value_wei,
+            "value": str(value_wei),  # u128 as a decimal string
             "gas_limit": 21_000,
             "max_fee_per_gas": max(base_fee * 2, 1_000_000_000),
             "max_priority_fee_per_gas": 1_000_000_000,

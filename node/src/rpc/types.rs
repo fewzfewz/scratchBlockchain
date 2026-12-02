@@ -53,7 +53,8 @@ pub(super) struct TxHistoryEntry {
     pub(super) block_height: u64,
     pub(super) sender: String,
     pub(super) to: Option<String>,
-    pub(super) value: u64,
+    #[serde(with = "common::amount")]
+    pub(super) value: u128,
     pub(super) nonce: u64,
     pub(super) is_contract_creation: bool,
     pub(super) status: Option<String>,
@@ -233,17 +234,3 @@ pub(super) struct MevRevealRequest {
     pub(super) commitment: String,
 }
 
-#[derive(Debug, Deserialize)]
-pub(super) struct DeployWasmRequest {
-    pub(super) name: String,
-    /// Base64-encoded WASM module bytes
-    pub(super) wasm: String,
-}
-
-#[derive(Debug, Deserialize)]
-pub(super) struct CallWasmRequest {
-    pub(super) name: String,
-    pub(super) func: String,
-    #[serde(default)]
-    pub(super) arg: i32,
-}

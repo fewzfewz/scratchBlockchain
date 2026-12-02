@@ -799,6 +799,7 @@ mod tests {
                 signature: vec![],
                 gas_used: 0,
                 base_fee: 0,
+                timestamp: 0,
                 last_commit_hash: [0; 32],
                 proposer: [0; 32],
                 next_validators_hash: [0; 32],

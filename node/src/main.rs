@@ -588,10 +588,11 @@ impl Node {
         // 9. Initialize Block Executor
         // ================================================================
         let evm_store = Arc::new(ChainStoreEvmStore::new(chain_store.clone()));
-        let block_executor = BlockExecutor::new(
+        let mut block_executor = BlockExecutor::new(
             EvmExecutor::with_store(evm_store.clone(), chain_id),
             chain_store.clone(),
         );
+        block_executor.set_block_gas_limit(config.security.max_gas_per_block);
         let block_executor = Arc::new(Mutex::new(block_executor));
 
         // ================================================================
@@ -603,10 +604,11 @@ impl Node {
             target_gas_utilization: 0.5,
         };
 
-        let producer_executor = BlockExecutor::new(
+        let mut producer_executor = BlockExecutor::new(
             EvmExecutor::with_store(evm_store, chain_id),
             chain_store.clone(),
         );
+        producer_executor.set_block_gas_limit(config.security.max_gas_per_block);
         let block_producer = Arc::new(Mutex::new(BlockProducer::new(
             tx_pool.clone(),
             bft_engine.clone(),

@@ -16,4 +16,3 @@ pub mod staking;
 pub mod state_root;
 pub mod test_utils;
 pub mod tx_pool;
-pub mod wasm_registry;
