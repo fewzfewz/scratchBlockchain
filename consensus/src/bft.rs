@@ -1,6 +1,7 @@
 use crate::ValidatorInfo;
 use common::consensus_types::{
-    is_one_third_plus, is_quorum, CommitCertificate, DoubleSignEvidence, Proposal, Step, Vote,
+    is_one_third_plus, is_quorum, CommitCertificate, DoubleSignEvidence, Proposal,
+    ProposalEquivocationEvidence, Step, Vote,
 };
 use common::crypto;
 use common::types::{Block, Hash};
@@ -11,6 +12,11 @@ use std::time::{Duration, Instant};
 /// Votes for rounds further ahead than this are dropped, so a validator cannot
 /// make us store votes for an unbounded number of future rounds.
 const MAX_FUTURE_ROUNDS: u64 = 100;
+
+/// Proposals kept per round: the first, and one conflicting one (proof of
+/// equivocation, and its block in case the network locked on it). More are
+/// ignored, so an equivocating proposer cannot flood or evict anything.
+const MAX_PROPOSALS_PER_ROUND: usize = 2;
 
 #[derive(Debug, Clone)]
 pub struct TimeoutConfig {
@@ -63,6 +69,16 @@ pub enum BftEvent {
     NeedBlock(Hash, u64),
     /// A validator signed two different votes for the same height/round/step.
     Equivocation(DoubleSignEvidence),
+    /// The proposer of a round signed two different proposals for it.
+    ProposalEquivocation(ProposalEquivocationEvidence),
+}
+
+/// Outcome of storing a proposal.
+enum Recorded {
+    New,
+    Known,
+    Equivocation(ProposalEquivocationEvidence),
+    Ignored,
 }
 
 /// The part of the engine that must survive a restart for safety: the lock
@@ -97,14 +113,18 @@ pub struct BftEngine {
     votes: HashMap<(u64, Step), HashMap<Vec<u8>, Vote>>,
     max_votes_per_round: usize,
 
-    /// Valid proposals seen for the current height, keyed by block hash. Lets a
-    /// node finalize a block that reached 2/3 precommit quorum even when it is
-    /// not the block the node last proposed itself.
+    /// Authentic proposals of this height, by block hash: where the block of
+    /// a prevote or precommit quorum is found, in any round.
     proposals_by_hash: HashMap<Hash, Proposal>,
 
-    /// Verified proposals for a future round of this height, replayed when we
-    /// enter that round.
-    future_proposals: HashMap<u64, Proposal>,
+    /// Authentic proposals of this height per round (at most
+    /// `MAX_PROPOSALS_PER_ROUND`; the first one is the round's proposal).
+    /// Includes past rounds (a late proposal can still be decided, paper
+    /// line 49) and future ones (replayed when we enter the round).
+    round_proposals: HashMap<u64, Vec<Proposal>>,
+
+    /// Round in which the prevote-quorum rule (paper line 36) already ran.
+    polka_round: Option<u64>,
 
     locked_block: Option<(Block, u64)>,
     valid_block: Option<(Block, u64)>,
@@ -138,7 +158,8 @@ impl BftEngine {
             votes: HashMap::new(),
             max_votes_per_round: 1000,
             proposals_by_hash: HashMap::new(),
-            future_proposals: HashMap::new(),
+            round_proposals: HashMap::new(),
+            polka_round: None,
             locked_block: None,
             valid_block: None,
             last_signed: None,
@@ -214,23 +235,17 @@ impl BftEngine {
         Some(vote)
     }
 
+    /// StartRound (paper lines 11-21). The proposer's side is driven by the
+    /// node calling `create_proposal`.
     pub fn start_round(&mut self, round: u64) -> Vec<BftEvent> {
         self.round = round;
         self.step = Step::Propose;
         self.proposal = None;
         self.own_proposal = None;
-        // Proposals from a previous height are no longer useful for finalizing.
-        let height = self.height;
-        self.proposals_by_hash.retain(|_, p| p.height == height);
-        self.future_proposals
-            .retain(|r, p| p.height == height && *r >= round);
         self.start_timeout(Step::Propose);
         let mut events = vec![BftEvent::NewRound(self.height, self.round)];
-        if let Some(proposal) = self.future_proposals.remove(&round) {
-            events.extend(self.handle_proposal(proposal));
-        }
-        // Votes for this round may already have arrived (they are what made us
-        // skip to it); a precommit quorum among them commits immediately.
+        // A proposal for this round may already be here, and votes for it
+        // (they are what made us skip to it): act on them now.
         events.extend(self.check_quorum());
         events
     }
@@ -253,100 +268,161 @@ impl BftEngine {
         if proposal.height > self.height {
             return vec![BftEvent::BehindSync(proposal.height)];
         }
-        if proposal.height != self.height || proposal.round < self.round {
+        if proposal.height != self.height || proposal.round > self.round + MAX_FUTURE_ROUNDS {
             return vec![];
         }
         if !self.proposal_is_authentic(&proposal) {
             return vec![];
         }
+        // A proof-of-lock round must be earlier than the proposal's round
+        // (paper line 28: 0 <= vr < r).
+        if matches!(proposal.valid_round, Some(vr) if vr >= proposal.round) {
+            tracing::warn!("Proposal with valid_round not before its round");
+            return vec![];
+        }
+
+        let round = proposal.round;
+        let mut events = Vec::new();
+        match self.record_proposal(&proposal) {
+            Recorded::New => {}
+            Recorded::Known | Recorded::Ignored => return events,
+            Recorded::Equivocation(evidence) => {
+                tracing::warn!(
+                    "Proposer {} equivocated at height={} round={}",
+                    hex::encode(&proposal.proposer[..proposal.proposer.len().min(6)]),
+                    proposal.height,
+                    round
+                );
+                // The block is kept (the network may lock on it), but we act
+                // on the first proposal of the round only.
+                events.push(BftEvent::ProposalEquivocation(evidence));
+            }
+        }
 
         // A proposal alone never moves us to a higher round (anyone could
-        // replay an old signed one); keep it until +1/3 of the stake is there.
-        if proposal.round > self.round {
-            if proposal.round <= self.round + MAX_FUTURE_ROUNDS {
-                self.future_proposals.insert(proposal.round, proposal);
-            }
-            return vec![];
-        }
-
-        if self.step != Step::Propose {
-            return vec![];
-        }
-
-        // Cache the valid proposal so a later precommit quorum on this block can
-        // be finalized even if we are currently tracking a different proposal.
-        if self.proposals_by_hash.len() >= 512 {
-            self.proposals_by_hash.clear();
-        }
-        self.proposals_by_hash
-            .insert(proposal.block.hash(), proposal.clone());
-
-        self.proposal = Some(proposal.clone());
-        self.step = Step::Prevote;
-        self.start_timeout(Step::Prevote);
-
-        let mut events = Vec::new();
-        let vote_hash = self.prevote_hash(&proposal.block.hash());
-        if let Some(vote) = self.sign_vote(Step::Prevote, vote_hash) {
-            self.add_vote(vote.clone());
-            events.push(BftEvent::BroadcastVote(vote));
+        // replay an old signed one); it waits until we enter that round.
+        if round > self.round {
+            return events;
         }
         events.extend(self.check_quorum());
         events
     }
 
-    /// Decide what to prevote for a proposed block under the Tendermint lock
-    /// rule: if we are locked on a different block, prevote nil unless there is
-    /// a proof-of-lock-change (a prevote quorum for the new block this round).
-    fn prevote_hash(&self, proposed_hash: &Hash) -> Option<Hash> {
-        match &self.locked_block {
-            Some((locked, _lock_round)) if locked.hash() != *proposed_hash => {
-                if self.has_quorum(self.round, Step::Prevote) == Some(Some(*proposed_hash)) {
-                    Some(*proposed_hash)
-                } else {
-                    tracing::info!("Locked on different block — prevoting nil");
-                    None
-                }
-            }
-            _ => Some(*proposed_hash),
+    /// Store an authentic proposal of this height (bounded per round).
+    fn record_proposal(&mut self, proposal: &Proposal) -> Recorded {
+        let header = proposal.signed_header();
+        let stored = self.round_proposals.entry(proposal.round).or_default();
+        if stored.iter().any(|p| p.signed_header() == header) {
+            return Recorded::Known;
+        }
+        if stored.len() >= MAX_PROPOSALS_PER_ROUND {
+            return Recorded::Ignored;
+        }
+        let evidence = stored.first().map(|first| ProposalEquivocationEvidence {
+            first: first.signed_header(),
+            second: header,
+        });
+        stored.push(proposal.clone());
+        self.proposals_by_hash
+            .entry(proposal.block.hash())
+            .or_insert_with(|| proposal.clone());
+        match evidence {
+            Some(evidence) => Recorded::Equivocation(evidence),
+            None => Recorded::New,
         }
     }
 
+    /// The proposal we are voting on in the current round, if any.
+    pub fn current_proposal(&self) -> Option<&Proposal> {
+        self.proposal.as_ref()
+    }
+
+    /// The round's proposal: the first authentic one we received.
+    fn round_proposal(&self, round: u64) -> Option<&Proposal> {
+        self.round_proposals.get(&round).and_then(|ps| ps.first())
+    }
+
+    /// A block we hold with this hash (from any proposal of this height).
+    fn block_for(&self, hash: &Hash) -> Option<Block> {
+        self.proposals_by_hash.get(hash).map(|p| p.block.clone())
+    }
+
+    /// Prevote on the current round's proposal (paper lines 22-33), once it
+    /// is here and, for a re-proposal, once its proof of lock is here too.
+    ///
+    /// - Fresh block (`valid_round` = None, line 22): prevote it unless we
+    ///   are locked on a different block.
+    /// - Re-proposal from round `vr` (line 28): wait for +2/3 prevotes for it
+    ///   in `vr`, then prevote it unless we are locked on a different block
+    ///   in a round after `vr`. This is what lets a validator locked in an
+    ///   earlier round move to a value the network has since locked on;
+    ///   without it, locked validators could stall the height (the old rule
+    ///   only accepted a quorum from the current round).
+    fn try_prevote_on_proposal(&mut self) -> Vec<BftEvent> {
+        if self.step != Step::Propose {
+            return vec![];
+        }
+        let Some(proposal) = self.round_proposal(self.round).cloned() else {
+            return vec![];
+        };
+        let hash = proposal.block.hash();
+        let locked_elsewhere = |after: Option<u64>| match &self.locked_block {
+            Some((block, lock_round)) => {
+                block.hash() != hash && !matches!(after, Some(vr) if *lock_round <= vr)
+            }
+            None => false,
+        };
+        let vote_hash = match proposal.valid_round {
+            None => (!locked_elsewhere(None)).then_some(hash),
+            Some(vr) => {
+                if self.has_quorum(vr, Step::Prevote) != Some(Some(hash)) {
+                    // Wait for the proof of lock, or the propose timeout.
+                    return vec![];
+                }
+                (!locked_elsewhere(Some(vr))).then_some(hash)
+            }
+        };
+        if vote_hash.is_none() {
+            tracing::info!("Locked on a different block — prevoting nil");
+        }
+
+        self.proposal = Some(proposal);
+        self.step = Step::Prevote;
+        self.start_timeout(Step::Prevote);
+        let mut events = Vec::new();
+        if let Some(vote) = self.sign_vote(Step::Prevote, vote_hash) {
+            self.add_vote(vote.clone());
+            events.push(BftEvent::BroadcastVote(vote));
+        }
+        events
+    }
+
+    /// Propose (paper lines 14-19): re-propose our valid block with the
+    /// round it got its prevote quorum in, or else the new `block`.
     pub fn create_proposal(&mut self, block: Block) -> Vec<BftEvent> {
         if !self.is_proposer(self.height, self.round) || !self.may_sign(Step::Propose) {
             return vec![];
         }
 
-        // Re-propose the block we are locked on / saw a quorum for, if any.
-        let propose_block = match (&self.locked_block, &self.valid_block) {
-            (Some((lb, _)), _) => lb.clone(),
-            (None, Some((vb, _))) => vb.clone(),
-            _ => block,
+        let (propose_block, valid_round) = match &self.valid_block {
+            Some((valid, valid_round)) => (valid.clone(), Some(*valid_round)),
+            None => (block, None),
         };
-
         let mut proposal = Proposal {
             height: self.height,
             round: self.round,
-            block: propose_block.clone(),
+            block: propose_block,
             signature: vec![],
             proposer: self.public_key.clone(),
+            valid_round,
         };
         proposal.signature = self.signing_key.sign(&proposal.signing_bytes());
         self.last_signed = Some((self.height, self.round, Step::Propose));
-
-        self.proposal = Some(proposal.clone());
+        // Our own first proposal of the round: always recorded as `New`.
+        self.record_proposal(&proposal);
         self.own_proposal = Some(proposal.clone());
-        self.proposals_by_hash
-            .insert(propose_block.hash(), proposal.clone());
-        self.step = Step::Prevote;
-        self.start_timeout(Step::Prevote);
 
         let mut events = vec![BftEvent::BroadcastProposal(proposal)];
-        let vote_hash = self.prevote_hash(&propose_block.hash());
-        if let Some(vote) = self.sign_vote(Step::Prevote, vote_hash) {
-            self.add_vote(vote.clone());
-            events.push(BftEvent::BroadcastVote(vote));
-        }
         events.extend(self.check_quorum());
         events
     }
@@ -357,10 +433,10 @@ impl BftEngine {
             // must sync the contiguous chain before we can participate.
             return vec![BftEvent::BehindSync(vote.height)];
         }
-        if vote.height != self.height || vote.round < self.round {
-            return vec![];
-        }
-        if vote.round > self.round + MAX_FUTURE_ROUNDS {
+        // Votes from earlier rounds of this height still count: a proof of
+        // lock (paper line 28) and a decision (line 49) can come from any
+        // round.
+        if vote.height != self.height || vote.round > self.round + MAX_FUTURE_ROUNDS {
             return vec![];
         }
         if !self.validators.contains_key(&vote.voter) {
@@ -457,88 +533,102 @@ impl BftEngine {
         None
     }
 
+    /// Apply every rule whose condition now holds (paper lines 28, 36, 44,
+    /// 49). Called after any new proposal or vote and on entering a round.
     fn check_quorum(&mut self) -> Vec<BftEvent> {
-        let mut events = vec![];
+        let mut events = self.try_prevote_on_proposal();
+        let round = self.round;
 
-        if self.step == Step::Prevote {
-            if let Some(hash) = self.has_quorum(self.round, Step::Prevote) {
-                self.step = Step::Precommit;
-                self.start_timeout(Step::Precommit);
-
-                // Lock on the block that got a prevote quorum this round.
-                if let Some(block_hash) = &hash {
-                    if let Some(proposal) = self.proposals_by_hash.get(block_hash) {
-                        let current_lock_round =
-                            self.locked_block.as_ref().map(|(_, r)| *r).unwrap_or(0);
-                        if self.round >= current_lock_round {
-                            let block = proposal.block.clone();
-                            let round = self.round;
-                            self.valid_block = Some((block.clone(), round));
-                            self.locked_block = Some((block, round));
+        match self.has_quorum(round, Step::Prevote) {
+            // Line 36: +2/3 prevotes for a block we hold, in our round, once.
+            // In the prevote step we lock on it and precommit it; in any later
+            // step it still becomes our valid block (what we re-propose).
+            Some(Some(hash))
+                if matches!(self.step, Step::Prevote | Step::Precommit)
+                    && self.polka_round != Some(round) =>
+            {
+                // Without the block we wait: the prevote timeout precommits nil.
+                if let Some(block) = self.block_for(&hash) {
+                    self.polka_round = Some(round);
+                    if self.step == Step::Prevote {
+                        self.locked_block = Some((block.clone(), round));
+                        self.step = Step::Precommit;
+                        self.start_timeout(Step::Precommit);
+                        if let Some(vote) = self.sign_vote(Step::Precommit, Some(hash)) {
+                            self.add_vote(vote.clone());
+                            events.push(BftEvent::BroadcastVote(vote));
                         }
                     }
+                    self.valid_block = Some((block, round));
                 }
-
-                if let Some(vote) = self.sign_vote(Step::Precommit, hash) {
+            }
+            // Line 44: +2/3 prevotes for nil.
+            Some(None) if self.step == Step::Prevote => {
+                self.step = Step::Precommit;
+                self.start_timeout(Step::Precommit);
+                if let Some(vote) = self.sign_vote(Step::Precommit, None) {
                     self.add_vote(vote.clone());
                     events.push(BftEvent::BroadcastVote(vote));
                 }
             }
+            _ => {}
         }
 
-        // Commit rule: +2/3 precommits for a block in this round finalize it,
-        // whatever step we are in.
+        // Line 49: +2/3 precommits for a block in any round of this height
+        // decide it, whatever step or round we are in.
         if self.step != Step::Commit {
-            if let Some(Some(hash)) = self.has_quorum(self.round, Step::Precommit) {
-                // It may not be the proposal we are currently tracking (e.g. a
-                // delayed proposer), so look it up from the proposals we saw.
-                let finalized = self
-                    .proposals_by_hash
-                    .get(&hash)
-                    .map(|p| (p.block.clone(), p.proposer.clone()))
-                    .or_else(|| {
-                        self.proposal
-                            .as_ref()
-                            .filter(|p| p.block.hash() == hash)
-                            .map(|p| (p.block.clone(), p.proposer.clone()))
-                    });
-
-                match finalized {
-                    Some((mut block, proposer)) => {
-                        block.commit = Some(self.commit_certificate(self.round, hash));
-                        self.step = Step::Commit;
-                        events.push(BftEvent::FinalizeBlock(block, proposer));
-
-                        self.height += 1;
-                        self.round = 0;
-                        self.step = Step::Propose;
-                        self.proposal = None;
-                        self.own_proposal = None;
-                        self.locked_block = None;
-                        self.valid_block = None;
-                        self.votes.clear();
-                        self.proposals_by_hash.clear();
-                        self.future_proposals.clear();
-                        // The new height needs its own propose timeout: if
-                        // its round-0 proposer is offline, this is what moves
-                        // it to round 1. (A stale timeout from the previous
-                        // height used to do that by accident.)
-                        self.start_timeout(Step::Propose);
-                        events.push(BftEvent::NewRound(self.height, 0));
-                    }
-                    None => {
-                        // The network reached 2/3 precommit quorum for a block we
-                        // have not seen the proposal for. Request it from a peer
-                        // instead of getting stuck or resetting the engine.
-                        tracing::info!(
-                            "Precommit quorum for a block not held locally — requesting sync"
-                        );
-                        events.push(BftEvent::NeedBlock(hash, self.height));
-                    }
-                }
+            if let Some((decided_round, hash)) = self.precommit_quorum_any_round() {
+                events.extend(self.decide(decided_round, hash));
             }
         }
 
+        events
+    }
+
+    /// A (round, block) with +2/3 precommits at this height, lowest round
+    /// first. (With less than 1/3 Byzantine stake there is at most one.)
+    fn precommit_quorum_any_round(&self) -> Option<(u64, Hash)> {
+        let mut rounds: Vec<u64> = self
+            .votes
+            .keys()
+            .filter(|(_, step)| *step == Step::Precommit)
+            .map(|(round, _)| *round)
+            .collect();
+        rounds.sort_unstable();
+        rounds.into_iter().find_map(|round| match self.has_quorum(round, Step::Precommit) {
+            Some(Some(hash)) => Some((round, hash)),
+            _ => None,
+        })
+    }
+
+    /// Finalize `hash` (decided in `round`) and move to the next height, or
+    /// ask the node for the block if we never received it.
+    fn decide(&mut self, round: u64, hash: Hash) -> Vec<BftEvent> {
+        let Some(proposal) = self.proposals_by_hash.get(&hash) else {
+            tracing::info!("Precommit quorum for a block not held locally — requesting sync");
+            return vec![BftEvent::NeedBlock(hash, self.height)];
+        };
+        let mut block = proposal.block.clone();
+        let proposer = proposal.proposer.clone();
+        block.commit = Some(self.commit_certificate(round, hash));
+        self.step = Step::Commit;
+        let mut events = vec![BftEvent::FinalizeBlock(block, proposer)];
+
+        self.height += 1;
+        self.round = 0;
+        self.step = Step::Propose;
+        self.proposal = None;
+        self.own_proposal = None;
+        self.locked_block = None;
+        self.valid_block = None;
+        self.polka_round = None;
+        self.votes.clear();
+        self.proposals_by_hash.clear();
+        self.round_proposals.clear();
+        // The new height needs its own propose timeout: if its round-0
+        // proposer is offline, this is what moves it to round 1.
+        self.start_timeout(Step::Propose);
+        events.push(BftEvent::NewRound(self.height, 0));
         events
     }
 
@@ -758,7 +848,8 @@ impl BftEngine {
         self.own_proposal = None;
         self.votes.clear();
         self.proposals_by_hash.clear();
-        self.future_proposals.clear();
+        self.round_proposals.clear();
+        self.polka_round = None;
         self.current_timeout = None;
         self.timeout_step = None;
         let round = self.round;
@@ -846,6 +937,7 @@ mod tests {
                 block,
                 signature: vec![],
                 proposer: self.pk.clone(),
+                valid_round: None,
             };
             proposal.signature = self.sk.sign(&proposal.signing_bytes());
             proposal
@@ -939,6 +1031,7 @@ mod tests {
             block: make_block(1),
             signature: vec![],
             proposer: vals[0].pk.clone(),
+            valid_round: None,
         };
         assert!(engine.handle_proposal(bad_proposal).is_empty());
     }
@@ -1262,6 +1355,169 @@ mod tests {
                 BftEvent::BroadcastVote(v) if v.step == Step::Prevote && v.block_hash.is_none()
             )));
         }
+    }
+
+    fn proposal_with_valid_round(
+        v: &Validator,
+        height: u64,
+        round: u64,
+        block: Block,
+        valid_round: Option<u64>,
+    ) -> Proposal {
+        let mut proposal = v.proposal(height, round, block);
+        proposal.valid_round = valid_round;
+        proposal.signature = v.sk.sign(&proposal.signing_bytes());
+        proposal
+    }
+
+    fn prevoted(events: &[BftEvent]) -> Option<Option<Hash>> {
+        events.iter().find_map(|e| match e {
+            BftEvent::BroadcastVote(v) if v.step == Step::Prevote => Some(v.block_hash),
+            _ => None,
+        })
+    }
+
+    /// Three validators other than `me`.
+    fn others(me: usize) -> Vec<usize> {
+        (0..4).filter(|i| *i != me).take(3).collect()
+    }
+
+    /// Paper line 28: a validator locked in round 0 prevotes a block
+    /// re-proposed with valid_round 1 once it holds that round's prevote
+    /// quorum (the old engine prevoted nil here, which could stall a height).
+    #[test]
+    fn locked_validator_follows_a_later_proof_of_lock() {
+        let (vals, infos) = validator_set(4, 100);
+        let p = proposer_index(&vals, &infos, 1, 2);
+        let me = (p + 1) % 4;
+        let mut engine = engine_for(&vals, &infos, me);
+        let (a, b) = (make_block(1), make_block(2));
+        engine.locked_block = Some((a, 0));
+        engine.start_round(2);
+        for i in others(me) {
+            engine.handle_vote(vals[i].vote(1, 1, Step::Prevote, Some(b.hash())));
+        }
+        let events =
+            engine.handle_proposal(proposal_with_valid_round(&vals[p], 1, 2, b.clone(), Some(1)));
+        assert_eq!(prevoted(&events), Some(Some(b.hash())));
+    }
+
+    /// A re-proposal waits for its proof of lock, then prevotes when the
+    /// last of those prevotes arrives.
+    #[test]
+    fn reproposal_waits_for_its_proof_of_lock() {
+        let (vals, infos) = validator_set(4, 100);
+        let p = proposer_index(&vals, &infos, 1, 2);
+        let me = (p + 1) % 4;
+        let mut engine = engine_for(&vals, &infos, me);
+        let b = make_block(2);
+        engine.start_round(2);
+        let events =
+            engine.handle_proposal(proposal_with_valid_round(&vals[p], 1, 2, b.clone(), Some(1)));
+        assert_eq!(prevoted(&events), None, "no proof of lock yet");
+        let mut all = Vec::new();
+        for i in others(me) {
+            all.extend(engine.handle_vote(vals[i].vote(1, 1, Step::Prevote, Some(b.hash()))));
+        }
+        assert_eq!(prevoted(&all), Some(Some(b.hash())));
+    }
+
+    /// Locked after the proof-of-lock round: the lock wins, prevote nil.
+    #[test]
+    fn lock_newer_than_the_proof_of_lock_prevotes_nil() {
+        let (vals, infos) = validator_set(4, 100);
+        let p = proposer_index(&vals, &infos, 1, 2);
+        let me = (p + 1) % 4;
+        let mut engine = engine_for(&vals, &infos, me);
+        let (a, b) = (make_block(1), make_block(2));
+        engine.locked_block = Some((a, 1));
+        engine.start_round(2);
+        for i in others(me) {
+            engine.handle_vote(vals[i].vote(1, 0, Step::Prevote, Some(b.hash())));
+        }
+        let events =
+            engine.handle_proposal(proposal_with_valid_round(&vals[p], 1, 2, b, Some(0)));
+        assert_eq!(prevoted(&events), Some(None));
+    }
+
+    /// Paper lines 14-19: the proposer re-proposes its valid block, naming
+    /// the round of its prevote quorum.
+    #[test]
+    fn proposer_reproposes_its_valid_block() {
+        let (vals, infos) = validator_set(4, 100);
+        let me = proposer_index(&vals, &infos, 1, 1);
+        let mut engine = engine_for(&vals, &infos, me);
+        let a = make_block(1);
+        engine.valid_block = Some((a.clone(), 0));
+        for i in others(me) {
+            engine.handle_vote(vals[i].vote(1, 0, Step::Prevote, Some(a.hash())));
+        }
+        engine.start_round(1);
+        let events = engine.create_proposal(make_block(7));
+        let proposal = events
+            .iter()
+            .find_map(|e| match e {
+                BftEvent::BroadcastProposal(p) => Some(p.clone()),
+                _ => None,
+            })
+            .expect("proposes");
+        assert_eq!(proposal.block.hash(), a.hash());
+        assert_eq!(proposal.valid_round, Some(0));
+        assert_eq!(prevoted(&events), Some(Some(a.hash())));
+    }
+
+    /// Two proposals for one round yield verifiable evidence; more are
+    /// ignored instead of evicting the real proposal.
+    #[test]
+    fn proposal_equivocation_is_reported_and_bounded() {
+        let (vals, infos) = validator_set(4, 100);
+        let p = proposer_index(&vals, &infos, 1, 0);
+        let me = (p + 1) % 4;
+        let mut engine = engine_for(&vals, &infos, me);
+        engine.start_round(0);
+        let (a, b, c) = (make_block(1), make_block(2), make_block(3));
+        let events = engine.handle_proposal(vals[p].proposal(1, 0, a.clone()));
+        assert_eq!(prevoted(&events), Some(Some(a.hash())));
+
+        let events = engine.handle_proposal(vals[p].proposal(1, 0, b));
+        let evidence = events
+            .iter()
+            .find_map(|e| match e {
+                BftEvent::ProposalEquivocation(ev) => Some(ev.clone()),
+                _ => None,
+            })
+            .expect("equivocation reported");
+        assert!(evidence.is_valid());
+        assert_eq!(evidence.first.proposer, vals[p].pk);
+
+        assert!(engine.handle_proposal(vals[p].proposal(1, 0, c)).is_empty());
+        assert_eq!(engine.proposals_by_hash.len(), 2);
+        assert!(engine.proposals_by_hash.contains_key(&a.hash()));
+    }
+
+    /// Paper line 49: a precommit quorum from an earlier round decides the
+    /// height even after the node moved on, using a late proposal.
+    #[test]
+    fn precommit_quorum_from_an_earlier_round_decides() {
+        let (vals, infos) = validator_set(4, 100);
+        let p = proposer_index(&vals, &infos, 1, 0);
+        let me = (p + 1) % 4;
+        let mut engine = engine_for(&vals, &infos, me);
+        engine.start_round(3);
+        let a = make_block(1);
+        engine.handle_proposal(vals[p].proposal(1, 0, a.clone()));
+        let mut events = Vec::new();
+        for i in others(me) {
+            events.extend(engine.handle_vote(vals[i].vote(1, 0, Step::Precommit, Some(a.hash()))));
+        }
+        let finalized = events.iter().find_map(|e| match e {
+            BftEvent::FinalizeBlock(block, _) => Some(block.clone()),
+            _ => None,
+        });
+        let finalized = finalized.expect("decided");
+        assert_eq!(finalized.hash(), a.hash());
+        assert_eq!(finalized.commit.as_ref().unwrap().round, 0);
+        assert_eq!(engine.height, 2);
     }
 
     #[test]

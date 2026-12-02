@@ -183,6 +183,8 @@ Phase A covers the cheap, isolated, highest-value fixes. **Status: all six are w
 
 **Decisions:** **WASM removed** (H2 closed): executor, `wasmtime`, registry, `/deploy_wasm`, `/call_wasm`, `/wasm/contracts`, frontend page; the pool rejects `WASM:` payloads. **Consensus: keep the custom BFT engine and fix H7** (`valid_round`/POL rules, proposal-equivocation evidence, multi-node tests) rather than migrate to CometBFT.
 
+**H7 (written, not compiled):** proposals carry `valid_round` (signed, `NEBULA_PROPOSAL_V3`). The engine follows Algorithm 1: the proposer re-proposes its valid block with its POL round (lines 14-19); a fresh proposal is prevoted unless locked elsewhere (22); a re-proposal waits for +2/3 prevotes in `valid_round` and is prevoted unless locked after it (28); a polka locks and precommits in the prevote step and always updates the valid block (36); a nil polka precommits nil (44); +2/3 precommits in any round of the height decide (49); past-round votes and proposals are kept. Without the polka'd block it precommits nil. At most 2 proposals per round are kept (no more 512-entry `clear()`), and a second one yields `ProposalEquivocationEvidence` (signed headers only), slashed on chain via the `proposal_evidence` staking action. Timeouts are still scheduled on entering a step (not after +2/3 of any vote, as in the paper): a liveness-only difference. Still open: model checking against the Quint/TLA+ spec.
+
 Phase B changes the protocol format: `u128` value, header timestamp, the fee/gas model, the EVM block env. It needs design sign-off.
 
 Phase C is bridge contract hardening and a redesign of the Nebula→ETH unlock flow.

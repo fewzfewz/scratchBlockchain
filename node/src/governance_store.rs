@@ -247,7 +247,13 @@ fn staking_action(payload: &[u8]) -> Option<(String, serde_json::Value)> {
     let action = value.get("action")?.as_str()?.to_string();
     matches!(
         action.as_str(),
-        "register_validator" | "delegate" | "unbond" | "undelegate" | "unjail" | "evidence"
+        "register_validator"
+            | "delegate"
+            | "unbond"
+            | "undelegate"
+            | "unjail"
+            | "evidence"
+            | "proposal_evidence"
     )
     .then_some((action, value))
 }
@@ -350,6 +356,16 @@ async fn apply_staking_action(
                 .and_then(|e| serde_json::from_value(e).ok())
                 .ok_or("Missing or malformed evidence")?;
             crate::staking::apply_evidence(trie, &evidence, slot)
+                .await
+                .map(|_| ())
+        }
+        "proposal_evidence" => {
+            let evidence: common::consensus_types::ProposalEquivocationEvidence = value
+                .get("evidence")
+                .cloned()
+                .and_then(|e| serde_json::from_value(e).ok())
+                .ok_or("Missing or malformed proposal evidence")?;
+            crate::staking::apply_proposal_evidence(trie, &evidence, slot)
                 .await
                 .map(|_| ())
         }

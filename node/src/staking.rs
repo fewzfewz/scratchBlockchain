@@ -430,13 +430,35 @@ pub async fn apply_evidence(
     if !evidence.is_valid() {
         return Err("evidence is not two validly signed conflicting votes".into());
     }
-    if evidence.first.height.saturating_add(UNBONDING_BLOCKS) < slot {
-        return Err(format!(
-            "evidence from height {} is too old",
-            evidence.first.height
-        ));
+    slash_equivocator(trie, &evidence.first.voter, evidence.first.height, slot).await
+}
+
+/// `proposal_evidence`: slash and permanently remove a validator that signed
+/// two different proposals for the same height and round, exactly as for a
+/// double vote.
+pub async fn apply_proposal_evidence(
+    trie: &Arc<Mutex<PatriciaTrie>>,
+    evidence: &common::consensus_types::ProposalEquivocationEvidence,
+    slot: u64,
+) -> Result<u128, String> {
+    if !evidence.is_valid() {
+        return Err("evidence is not two validly signed conflicting proposals".into());
     }
-    let voter = hex::encode(&evidence.first.voter);
+    slash_equivocator(trie, &evidence.first.proposer, evidence.first.height, slot).await
+}
+
+/// Slash, jail and tombstone the validator with key `offender` for signing
+/// conflicting messages at `height`.
+async fn slash_equivocator(
+    trie: &Arc<Mutex<PatriciaTrie>>,
+    offender: &[u8],
+    height: u64,
+    slot: u64,
+) -> Result<u128, String> {
+    if height.saturating_add(UNBONDING_BLOCKS) < slot {
+        return Err(format!("evidence from height {} is too old", height));
+    }
+    let voter = hex::encode(offender);
     let mut validators = load_validators(trie).await?;
     let entry = validators
         .iter_mut()
@@ -481,7 +503,7 @@ pub async fn apply_evidence(
         "⚔️ Validator {} slashed {} for double signing at height {} (block {})",
         address,
         penalty + queued_penalty,
-        evidence.first.height,
+        height,
         slot
     );
     Ok(penalty + queued_penalty)

@@ -123,6 +123,7 @@ mod tests {
             block: Block::new(Header::new([0; 32], 2), vec![signed_tx()]),
             signature: vec![],
             proposer: key.public_key(),
+            valid_round: None,
         };
         proposal.signature = key.sign(&proposal.signing_bytes());
         assert!(consensus_message(&ConsensusMessage::Proposal(proposal.clone())).is_ok());

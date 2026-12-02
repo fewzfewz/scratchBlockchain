@@ -18,7 +18,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use common::consensus_types::{
-    ConsensusMessage, DoubleSignEvidence, Proposal, Step, ValidatorInfo, Vote,
+    ConsensusMessage, DoubleSignEvidence, Proposal, ProposalEquivocationEvidence, Step,
+    ValidatorInfo, Vote,
 };
 use common::crypto::SigningKey;
 use common::types::{Block, Hash, Header};
@@ -74,6 +75,7 @@ struct SimNode {
     seen: HashSet<Hash>,
     proposed: HashSet<(u64, u64)>,
     evidence: Vec<DoubleSignEvidence>,
+    proposal_evidence: Vec<ProposalEquivocationEvidence>,
 }
 
 struct Sim {
@@ -126,6 +128,7 @@ impl Sim {
                     seen: HashSet::new(),
                     proposed: HashSet::new(),
                     evidence: Vec::new(),
+                    proposal_evidence: Vec::new(),
                 }
             })
             .collect();
@@ -178,6 +181,7 @@ impl Sim {
                     );
                 }
                 BftEvent::Equivocation(e) => self.nodes[i].evidence.push(e),
+                BftEvent::ProposalEquivocation(e) => self.nodes[i].proposal_evidence.push(e),
                 BftEvent::BehindSync(_) | BftEvent::NeedBlock(_, _) => self.sync(i),
                 BftEvent::NewRound(_, _) | BftEvent::Timeout { .. } => {}
             }
@@ -246,6 +250,7 @@ impl Sim {
                     block: block.clone(),
                     signature: vec![],
                     proposer: pk.clone(),
+                    valid_round: None,
                 };
                 p.signature = sk.sign(&p.signing_bytes());
                 self.queue.push_back((b, to, ConsensusMessage::Proposal(p)));
@@ -478,6 +483,13 @@ fn equivocating_validator_cannot_fork_and_is_caught() {
             );
             for e in &sim.nodes[i].evidence {
                 assert_eq!(e.first.voter, byz_pk, "evidence against an honest node");
+            }
+            // Conflicting proposals are only seen by a node that receives
+            // both; any proposal evidence must be valid and against the
+            // Byzantine proposer.
+            for e in &sim.nodes[i].proposal_evidence {
+                assert!(e.is_valid(), "seed {seed}: invalid proposal evidence");
+                assert_eq!(e.first.proposer, byz_pk, "evidence against an honest proposer");
             }
         }
     }

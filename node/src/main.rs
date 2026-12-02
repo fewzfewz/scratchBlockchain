@@ -1015,10 +1015,40 @@ impl Node {
                         .reported_equivocators
                         .insert(evidence.first.voter.clone())
                     {
-                        if let Err(e) = self.submit_evidence(&evidence).await {
+                        let action = serde_json::json!({
+                            "action": "evidence",
+                            "evidence": evidence,
+                        });
+                        if let Err(e) = self
+                            .submit_evidence(action, &evidence.first.voter, evidence.first.height)
+                            .await
+                        {
                             warn!("Could not submit double-sign evidence: {}", e);
                             self.reported_equivocators.remove(&evidence.first.voter);
                         }
+                    }
+                }
+            }
+
+            BftEvent::ProposalEquivocation(evidence) => {
+                // Two signed proposals for one round: slashable like a
+                // double vote. Report each proposer once.
+                if evidence.is_valid()
+                    && self
+                        .reported_equivocators
+                        .insert(evidence.first.proposer.clone())
+                {
+                    let action = serde_json::json!({
+                        "action": "proposal_evidence",
+                        "evidence": evidence,
+                    });
+                    if let Err(e) = self
+                        .submit_evidence(action, &evidence.first.proposer, evidence.first.height)
+                        .await
+                    {
+                        warn!("Could not submit proposal evidence: {}", e);
+                        self.reported_equivocators
+                            .remove(&evidence.first.proposer);
                     }
                 }
             }
@@ -1934,7 +1964,9 @@ impl Node {
     /// alone changes nothing).
     async fn submit_evidence(
         &self,
-        evidence: &common::consensus_types::DoubleSignEvidence,
+        action: serde_json::Value,
+        offender: &[u8],
+        height: u64,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let address = common::crypto::derive_address_from_public_key(
             &self.evidence_key.verifying_key().to_bytes(),
@@ -1946,10 +1978,7 @@ impl Node {
             .iter()
             .filter(|t| t.sender == address && t.nonce >= onchain)
             .count() as u64;
-        let payload = serde_json::to_vec(&serde_json::json!({
-            "action": "evidence",
-            "evidence": evidence,
-        }))?;
+        let payload = serde_json::to_vec(&action)?;
         let mut tx = common::types::Transaction {
             sender: address,
             nonce: onchain + pending,
@@ -1970,9 +1999,9 @@ impl Node {
             .send(NetworkCommand::BroadcastTransaction(tx))
             .await?;
         warn!(
-            "⚔️ Submitted double-sign evidence against {} at height {}",
-            hex::encode(&evidence.first.voter[..8]),
-            evidence.first.height
+            "⚔️ Submitted equivocation evidence against {} at height {}",
+            hex::encode(&offender[..offender.len().min(8)]),
+            height
         );
         Ok(())
     }
