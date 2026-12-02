@@ -185,6 +185,33 @@ struct BftPersistedState {
 
 /// Blocks `start_height..` (at most `limit`, clamped to `1..=SYNC_BATCH_SIZE`)
 /// for a sync response, kept under the sync codec's message limit.
+/// Sync requests served at once. Each holds a blocking-pool thread while it
+/// reads and decodes up to a batch of blocks; past this, requests get an
+/// empty response and the peer retries (or asks someone else).
+const MAX_CONCURRENT_SYNC_SERVES: usize = 4;
+static SYNC_SERVES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// A slot among `MAX_CONCURRENT_SYNC_SERVES`, released on drop.
+struct SyncServeSlot;
+
+impl SyncServeSlot {
+    fn acquire() -> Option<Self> {
+        use std::sync::atomic::Ordering;
+        SYNC_SERVES
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < MAX_CONCURRENT_SYNC_SERVES).then_some(n + 1)
+            })
+            .ok()
+            .map(|_| SyncServeSlot)
+    }
+}
+
+impl Drop for SyncServeSlot {
+    fn drop(&mut self) {
+        SYNC_SERVES.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
 fn read_blocks_for_sync(
     chain_store: &ChainStore,
     start_height: u64,
@@ -1684,8 +1711,17 @@ impl Node {
     ) -> Result<(), Box<dyn std::error::Error>> {
         let chain_store = self.chain_store.clone();
         let network_cmd_sender = self.network_cmd_sender.clone();
+        let Some(slot) = SyncServeSlot::acquire() else {
+            debug!("Sync: busy, sending {} an empty response", peer);
+            let _ = network_cmd_sender.try_send(NetworkCommand::SendBlockResponse {
+                channel,
+                blocks: Vec::new(),
+            });
+            return Ok(());
+        };
         tokio::spawn(async move {
             let read = tokio::task::spawn_blocking(move || {
+                let _slot = slot;
                 read_blocks_for_sync(&chain_store, start_height, limit)
             })
             .await;

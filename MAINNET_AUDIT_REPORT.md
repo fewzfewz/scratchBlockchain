@@ -70,9 +70,30 @@ Receipts are keyed only by the transaction hash. `validate_block` does not rejec
 - Gossipsub runs without peer scoring. The libp2p identity is regenerated on every start, so bootstrap `/p2p/<id>` addresses break and bans don't persist. Kademlia uses defaults. There are no per-IP or subnet caps.
 - **Fix:** give the gossip validator a snapshot of the validator set and `Reject` non-validator votes and proposals from non-proposers. Enable `peer_score_params` with topic scores. Persist the node key. Add per-IP and subnet connection limits. Document a sentry-node topology for validators.
 
+**H3 status (written, not compiled):**
+- Done:
+  - The libp2p key is persisted at `<data_dir>/node_key` (0600). A corrupt file is a startup error.
+  - Gossipsub peer scoring is on: each invalid message costs -50·n², positive credit is capped at 50, and more than 4 peers behind one IP are penalized. The node's reputation is fed in as the application score.
+  - Gossip, publish and graylist thresholds are -20, -60 and -90.
+  - Inbound connections are capped at 4 per IP and 16 per /24 (or /48). Loopback is exempt.
+  - Banned peers are disconnected and refused on connect.
+  - Kademlia uses its own protocol, `/nebula/kad/1.0.0`, not the public IPFS DHT.
+  - Votes signed by keys outside the validator set were already rejected (Phase A).
+- Still open:
+  - rejecting proposals from non-proposers at the gossip layer;
+  - rate-limiting consensus messages per validator key, not per relay;
+  - sentry-node documentation.
+
 ### H4 — Block sync is served on the consensus event loop · `node/src/main.rs:1553`
 `handle_block_request` reads and JSON-decodes up to 16 MB of blocks synchronously inside the same `select!` loop that drives BFT timeouts. Inbound requests are not rate-limited. `start_height + limit - 1` underflows when `limit = 0`. A peer that spams requests makes the validator miss rounds.
 - **Fix:** serve sync from a separate task using a read-only snapshot. Rate-limit per peer, clamp `limit` to `1..=SYNC_BATCH_SIZE`, and return the stored raw bytes without re-decoding.
+
+**H4 status (written, not compiled):**
+- Done:
+  - Sync is served from a spawned task with a blocking read (Phase A), and `limit` is clamped.
+  - Inbound block requests are rate-limited per peer (5/s, burst 10). Excess requests are dropped and lightly penalized.
+  - At most 4 requests are served at once; the rest get an empty response.
+- Still open: serving stored bytes without re-decoding (needs a wire-format change).
 
 ### H5 — Consensus signatures replay across networks · `common/src/consensus_types.rs:84,118`
 `Vote::signing_bytes` and `Proposal::signing_bytes` include no chain_id or genesis hash. A testnet vote and a mainnet vote at the same (height, round, step) together form valid `DoubleSignEvidence`, so an honest validator who reuses a key gets slashed on mainnet. **Fix:** covered by C1's domain binding.
