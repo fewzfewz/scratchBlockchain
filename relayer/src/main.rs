@@ -11,12 +11,16 @@
 //!    transaction — relayers take turns per lock, so normally exactly one
 //!    pays for it, and consensus rejects any duplicate.
 //!
+//! Locks are identified by the contract's `messageId`, and attestations are
+//! bound to this Ethereum chain id and contract address; the relayer refuses
+//! to attest if the Nebula relayer config names a different contract.
+//!
 //! Progress (last scanned block, unminted locks) is kept in `--state-file`,
 //! so a restarted relayer resumes where it stopped.
 
 use anyhow::{anyhow, bail, Context, Result};
 use clap::Parser;
-use common::bridge::{self, Attestation, BridgeMint, EthLock};
+use common::bridge::{self, Attestation, BridgeMint, EthBridgeId, EthLock};
 use common::types::Transaction;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -67,6 +71,7 @@ struct Args {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PendingLock {
+    eth_tx_hash: String,
     recipient: String,
     amount: String,
     /// Polls since the lock reached the attestation threshold.
@@ -77,8 +82,8 @@ struct PendingLock {
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct State {
     next_block: u64,
-    /// ETH lock tx hash (0x…) → lock, until it is minted on Nebula.
-    pending: BTreeMap<String, PendingLock>,
+    /// Lock `messageId` → lock, until it is minted on Nebula.
+    pending: BTreeMap<u64, PendingLock>,
 }
 
 impl State {
@@ -105,7 +110,22 @@ struct Relayer {
     http: reqwest::Client,
     key: ed25519_dalek::SigningKey,
     submitter: ed25519_dalek::SigningKey,
+    /// The Ethereum chain and contract attestations are bound to.
+    eth_side: EthBridgeId,
     state: State,
+}
+
+impl PendingLock {
+    fn lock(&self, message_id: u64) -> Result<EthLock> {
+        Ok(EthLock {
+            message_id,
+            eth_tx_hash: bridge::decode_fixed(&self.eth_tx_hash)
+                .ok_or_else(|| anyhow!("bad tx hash"))?,
+            recipient: bridge::decode_fixed(&self.recipient)
+                .ok_or_else(|| anyhow!("bad recipient"))?,
+            amount: self.amount.parse()?,
+        })
+    }
 }
 
 fn parse_key(hex_seed: &str) -> Result<ed25519_dalek::SigningKey> {
@@ -163,21 +183,26 @@ impl Relayer {
                     .unwrap_or_default()
                     .to_lowercase();
                 match bridge::parse_tokens_locked_log(log, &self.args.bridge) {
-                    Ok(Some(EthLock { amount, recipient })) => {
+                    Ok(Some(lock)) => {
                         info!(
-                            "🔒 ETH lock {} — {} wei to 0x{}",
+                            "🔒 ETH lock #{} ({}) — {} wei to 0x{}",
+                            lock.message_id,
                             short(&tx),
-                            amount,
-                            hex::encode(recipient)
+                            lock.amount,
+                            hex::encode(lock.recipient)
                         );
-                        self.state.pending.entry(tx).or_insert(PendingLock {
-                            recipient: format!("0x{}", hex::encode(recipient)),
-                            amount: amount.to_string(),
-                            ready_polls: 0,
-                        });
+                        self.state
+                            .pending
+                            .entry(lock.message_id)
+                            .or_insert(PendingLock {
+                                eth_tx_hash: format!("0x{}", hex::encode(lock.eth_tx_hash)),
+                                recipient: format!("0x{}", hex::encode(lock.recipient)),
+                                amount: lock.amount.to_string(),
+                                ready_polls: 0,
+                            });
                     }
                     Ok(None) => {}
-                    Err(e) => warn!("Skipping lock {}: {}", short(&tx), e),
+                    Err(e) => warn!("Skipping lock in {}: {}", short(&tx), e),
                 }
             }
             self.state.next_block = to + 1;
@@ -189,42 +214,47 @@ impl Relayer {
     /// Attest every pending lock and submit the ones that are ready.
     async fn process_pending(&mut self) -> Result<()> {
         let me = hex::encode(self.key.verifying_key().to_bytes());
-        let locks: Vec<(String, PendingLock)> = self
+        let ours = format!("0x{}", hex::encode(self.eth_side.address));
+        let locks: Vec<(u64, PendingLock)> = self
             .state
             .pending
             .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
+            .map(|(k, v)| (*k, v.clone()))
             .collect();
-        for (eth_tx, lock) in locks {
-            let status = match self
-                .nebula_get(&format!("/bridge/attestations/{}", eth_tx))
-                .await
-            {
+        for (id, pending) in locks {
+            let status = match self.nebula_get(&format!("/bridge/attestations/{}", id)).await {
                 Ok(s) => s,
                 Err(e) => {
                     warn!("No Nebula node reachable: {}", e);
                     return Ok(());
                 }
             };
+            // Attest only for the contract and chain Nebula trusts.
+            let theirs = status["eth_bridge"].as_str().unwrap_or_default();
+            if !theirs.eq_ignore_ascii_case(&ours)
+                || status["eth_chain_id"].as_u64() != Some(self.eth_side.chain_id)
+            {
+                warn!(
+                    "Nebula's bridge config ({} on chain {}) is not this relayer's ({} on chain {}); not attesting",
+                    theirs, status["eth_chain_id"], ours, self.eth_side.chain_id
+                );
+                return Ok(());
+            }
             if status["minted"].as_bool() == Some(true) {
-                info!("✅ Lock {} is minted on Nebula", short(&eth_tx));
-                self.state.pending.remove(&eth_tx);
+                info!("✅ Lock #{} is minted on Nebula", id);
+                self.state.pending.remove(&id);
                 continue;
             }
-            let eth_hash: [u8; 32] =
-                bridge::decode_fixed(&eth_tx).ok_or_else(|| anyhow!("bad tx hash"))?;
-            let recipient: [u8; 20] =
-                bridge::decode_fixed(&lock.recipient).ok_or_else(|| anyhow!("bad recipient"))?;
-            let amount: u128 = lock.amount.parse()?;
+            let lock = pending.lock(id)?;
 
             // Post our attestation to every node (idempotent), so the pool is
             // complete wherever the mint gets assembled.
-            let attestation =
-                bridge::attest(&self.key, self.args.chain_id, &eth_hash, &recipient, amount);
+            let attestation = bridge::attest(&self.key, self.args.chain_id, &self.eth_side, &lock);
             let body = serde_json::json!({
-                "eth_tx_hash": eth_tx,
-                "recipient": lock.recipient,
-                "amount": lock.amount,
+                "message_id": id,
+                "eth_tx_hash": pending.eth_tx_hash,
+                "recipient": pending.recipient,
+                "amount": pending.amount,
                 "attestation": attestation,
             });
             for url in &self.args.nebula_rpc {
@@ -237,22 +267,22 @@ impl Relayer {
                 }
             }
 
-            // Attestations for exactly this claim, from any node's pool.
+            // Attestations for exactly this lock, from any node's pool.
             let threshold = status["threshold"].as_u64().unwrap_or(u64::MAX);
             let mut attestations: BTreeMap<String, Attestation> = BTreeMap::new();
             attestations.insert(me.clone(), attestation);
             for url in &self.args.nebula_rpc {
-                let Ok(s) = self
-                    .get(url, &format!("/bridge/attestations/{}", eth_tx))
-                    .await
-                else {
+                let Ok(s) = self.get(url, &format!("/bridge/attestations/{}", id)).await else {
                     continue;
                 };
                 for entry in s["entries"].as_array().into_iter().flatten() {
                     let same = entry["recipient"]
                         .as_str()
-                        .is_some_and(|r| r.eq_ignore_ascii_case(&lock.recipient))
-                        && entry["amount"].as_str() == Some(lock.amount.as_str());
+                        .is_some_and(|r| r.eq_ignore_ascii_case(&pending.recipient))
+                        && entry["eth_tx_hash"]
+                            .as_str()
+                            .is_some_and(|h| h.eq_ignore_ascii_case(&pending.eth_tx_hash))
+                        && entry["amount"].as_str() == Some(pending.amount.as_str());
                     if !same {
                         continue;
                     }
@@ -265,8 +295,8 @@ impl Relayer {
             }
             if (attestations.len() as u64) < threshold {
                 debug!(
-                    "Lock {}: {}/{} attestations",
-                    short(&eth_tx),
+                    "Lock #{}: {}/{} attestations",
+                    id,
                     attestations.len(),
                     threshold
                 );
@@ -287,27 +317,18 @@ impl Relayer {
             relayers.sort();
             let n = relayers.len().max(1);
             let pos = relayers.iter().position(|r| *r == me).unwrap_or(0);
-            let turn = (pos + n - (eth_hash[0] as usize % n)) % n;
-            let ready = self.state.pending.get_mut(&eth_tx).map(|l| {
+            let turn = (pos + n - (id as usize % n)) % n;
+            let ready = self.state.pending.get_mut(&id).map(|l| {
                 l.ready_polls += 1;
                 l.ready_polls
             });
             if ready.unwrap_or(0) <= turn as u64 * 2 {
                 continue;
             }
-            let mint = BridgeMint {
-                eth_tx_hash: eth_tx.clone(),
-                recipient: lock.recipient.clone(),
-                amount: lock.amount.clone(),
-                attestations: attestations.into_values().collect(),
-            };
+            let mint = BridgeMint::new(&lock, attestations.into_values().collect());
             match self.submit_mint(&mint).await {
-                Ok(hash) => info!(
-                    "🌉 Submitted mint for lock {} (tx {})",
-                    short(&eth_tx),
-                    short(&hash)
-                ),
-                Err(e) => warn!("Mint submission for {} failed: {}", short(&eth_tx), e),
+                Ok(hash) => info!("🌉 Submitted mint for lock #{} (tx {})", id, short(&hash)),
+                Err(e) => warn!("Mint submission for lock #{} failed: {}", id, e),
             }
         }
         self.state.save(&self.args.state_file)?;
@@ -418,6 +439,8 @@ async fn main() -> Result<()> {
         args.confirmations
     );
     let poll = Duration::from_millis(args.poll_ms);
+    let address: [u8; 20] = bridge::decode_fixed(&args.bridge)
+        .ok_or_else(|| anyhow!("ETH_BRIDGE_ADDRESS must be a 20-byte hex address"))?;
     let mut relayer = Relayer {
         http: reqwest::Client::builder()
             .timeout(Duration::from_secs(10))
@@ -425,8 +448,22 @@ async fn main() -> Result<()> {
         args,
         key,
         submitter,
+        eth_side: EthBridgeId {
+            chain_id: 0,
+            address,
+        },
         state,
     };
+    // Attestations are bound to the chain the RPC actually serves.
+    let chain = relayer
+        .eth("eth_chainId", serde_json::json!([]))
+        .await
+        .context("eth_chainId")?;
+    relayer.eth_side.chain_id = u64::from_str_radix(
+        chain.as_str().unwrap_or("0x0").trim_start_matches("0x"),
+        16,
+    )?;
+    info!("Ethereum chain id {}", relayer.eth_side.chain_id);
     loop {
         if let Err(e) = relayer.scan().await {
             warn!("Ethereum scan failed: {}", e);

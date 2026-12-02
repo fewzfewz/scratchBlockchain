@@ -1109,6 +1109,20 @@ impl ChainGovernance {
                     .and_then(|d| d.as_str())
                     .unwrap_or("");
                 let proposal_type = match value.get("proposal_type").and_then(|t| t.as_str()) {
+                    Some("parameter_change") => ProposalType::ParameterChange {
+                        key: value
+                            .get("key")
+                            .and_then(|k| k.as_str())
+                            .filter(|k| !k.is_empty())
+                            .ok_or("parameter_change needs a key")?
+                            .to_string(),
+                        // Objects are kept as their JSON text.
+                        value: match value.get("value") {
+                            Some(serde_json::Value::String(v)) => v.clone(),
+                            Some(v) => v.to_string(),
+                            None => return Err("parameter_change needs a value".into()),
+                        },
+                    },
                     Some("software_upgrade") => ProposalType::SoftwareUpgrade {
                         version: value
                             .get("version")

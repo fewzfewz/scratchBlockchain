@@ -64,6 +64,19 @@ pub struct BlockExecutor {
 
     /// Fees paid by the last executed block.
     last_fees: BlockFees,
+
+    /// Block gas limit, exposed to contracts as `GASLIMIT`.
+    block_gas_limit: u64,
+}
+
+/// How far a header's timestamp may run ahead of a validator's clock.
+pub const MAX_FUTURE_DRIFT_SECS: u64 = 15;
+
+fn unix_now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 /// Fees the transactions of one block paid.
@@ -95,116 +108,18 @@ impl BlockExecutor {
             evm,
             chain_store,
             last_fees: BlockFees::default(),
+            block_gas_limit: 30_000_000,
         }
+    }
+
+    /// The configured block gas limit (`security.max_gas_per_block`).
+    pub fn set_block_gas_limit(&mut self, gas_limit: u64) {
+        self.block_gas_limit = gas_limit;
     }
 
     /// Fees paid by the most recently executed block.
     pub fn last_block_fees(&self) -> BlockFees {
         self.last_fees
-    }
-
-    /// `WASMDEPLOY:<name>:<module>`: validate the module and register it under
-    /// a name that is not taken yet (no overwriting someone else's contract).
-    fn execute_wasm_deploy(payload: &[u8], chain_store: &Arc<ChainStore>) -> TransactionReceipt {
-        let rest = &payload[execution::WASM_DEPLOY_PREFIX.len()..];
-        let Some(sep) = rest.iter().position(|b| *b == b':') else {
-            return Self::failed_receipt("Invalid WASM deploy payload");
-        };
-        let Ok(name) = std::str::from_utf8(&rest[..sep]) else {
-            return Self::failed_receipt("Invalid WASM contract name");
-        };
-        let module = &rest[sep + 1..];
-        let registry = crate::wasm_registry::WasmRegistry::new(chain_store.clone());
-        if matches!(registry.get(name), Ok(Some(_))) {
-            return Self::failed_receipt(format!("WASM contract '{}' already exists", name));
-        }
-        let valid = execution::WasmExecutor::new()
-            .map_err(|e| e.to_string())
-            .and_then(|exec| exec.validate_module(module).map_err(|e| e.to_string()));
-        if let Err(e) = valid {
-            return Self::failed_receipt(format!("Invalid WASM module: {}", e));
-        }
-        match registry.deploy(name, module) {
-            Ok(()) => Self::success_receipt(21_000),
-            Err(e) => Self::failed_receipt(e.to_string()),
-        }
-    }
-
-    fn execute_wasm_tx(payload: &[u8], chain_store: &Arc<ChainStore>) -> TransactionReceipt {
-        let rest = match std::str::from_utf8(&payload[execution::WASM_TX_PREFIX.len()..]) {
-            Ok(s) => s,
-            Err(_) => {
-                return TransactionReceipt {
-                    success: false,
-                    gas_used: 21_000,
-                    output: vec![],
-                    created_address: None,
-                    revert_reason: Some("Invalid WASM payload encoding".into()),
-                    logs: vec![],
-                };
-            }
-        };
-        let parts: Vec<&str> = rest.splitn(3, ':').collect();
-        if parts.len() < 2 {
-            return TransactionReceipt {
-                success: false,
-                gas_used: 21_000,
-                output: vec![],
-                created_address: None,
-                revert_reason: Some("Invalid WASM payload".into()),
-                logs: vec![],
-            };
-        }
-        let name = parts[0];
-        let func = parts[1];
-        let arg: i32 = parts.get(2).and_then(|s| s.parse().ok()).unwrap_or(0);
-        let registry = crate::wasm_registry::WasmRegistry::new(chain_store.clone());
-        let wasm = match registry.get(name) {
-            Ok(Some(b)) => b,
-            _ => {
-                return TransactionReceipt {
-                    success: false,
-                    gas_used: 21_000,
-                    output: vec![],
-                    created_address: None,
-                    revert_reason: Some(format!("WASM contract '{}' not found", name)),
-                    logs: vec![],
-                };
-            }
-        };
-        let storage = Arc::new(crate::wasm_registry::ChainWasmStorage::new(
-            chain_store.clone(),
-            name,
-            false,
-        ));
-        match execution::WasmExecutor::new() {
-            Ok(exec) => match exec.execute_i32_with_storage(&wasm, func, arg, storage) {
-                Ok((result, gas)) => TransactionReceipt {
-                    success: true,
-                    gas_used: gas.max(21_000),
-                    output: result.to_le_bytes().to_vec(),
-                    created_address: None,
-                    revert_reason: None,
-                    logs: vec![],
-                },
-                Err(e) => TransactionReceipt {
-                    success: false,
-                    gas_used: 21_000,
-                    output: vec![],
-                    created_address: None,
-                    revert_reason: Some(e.to_string()),
-                    logs: vec![],
-                },
-            },
-            Err(e) => TransactionReceipt {
-                success: false,
-                gas_used: 21_000,
-                output: vec![],
-                created_address: None,
-                revert_reason: Some(e.to_string()),
-                logs: vec![],
-            },
-        }
     }
 
     /// A plain value transfer has no payload. Anything with a payload
@@ -335,7 +250,7 @@ impl BlockExecutor {
                 sender_only(balance),
             );
         };
-        let value = tx.value as u128;
+        let value = tx.value;
         if balance < value {
             return (
                 Self::failed_receipt_with_gas(
@@ -392,11 +307,14 @@ impl BlockExecutor {
         // Tips go to the proposer: native ones are credited below, EVM ones
         // by revm to the coinbase.
         let proposer = crate::accounts::address_of_public_key(&block.header.proposer);
-        self.evm.set_block_env(
-            block.header.slot,
+        self.evm.set_block_env(execution::evm::BlockParams {
+            number: block.header.slot,
+            timestamp: block.header.timestamp,
             base_fee,
-            Address::from_slice(&proposer),
-        );
+            gas_limit: self.block_gas_limit,
+            coinbase: Address::from_slice(&proposer),
+            prevrandao: block.header.parent_hash,
+        });
         let mut fees = BlockFees::default();
         let mut native_tips: u128 = 0;
         prevalidate_signatures(&block.extrinsics, chain_id);
@@ -412,11 +330,9 @@ impl BlockExecutor {
             // governance_store::apply_extrinsics (they need the trie).
             let is_governance = ChainGovernance::is_governance_payload(body)
                 || crate::governance_store::is_staking_payload(body)
-                || crate::bridge_mint::is_bridge_mint_payload(body);
-            let is_wasm = body.starts_with(execution::WASM_TX_PREFIX);
-            let is_wasm_deploy = body.starts_with(execution::WASM_DEPLOY_PREFIX);
-            let is_native =
-                is_governance || is_wasm || is_wasm_deploy || Self::is_native_transfer(tx);
+                || crate::bridge_mint::is_bridge_mint_payload(body)
+                || crate::bridge_mint::is_bridge_burn_payload(body);
+            let is_native = is_governance || Self::is_native_transfer(tx);
 
             if is_native {
                 // Every native kind pays its intrinsic fee first.
@@ -485,17 +401,17 @@ impl BlockExecutor {
                     }
                 }
 
-                let mut receipt = if is_governance {
-                    // Applied afterwards by governance_store::apply_extrinsics.
-                    Self::success_receipt(gas)
-                } else if is_wasm_deploy {
-                    Self::execute_wasm_deploy(body, &self.chain_store)
-                } else {
-                    // WASM contract call: payload `WASM:<name>:<func>:<arg>`
-                    Self::execute_wasm_tx(body, &self.chain_store)
-                };
-                receipt.gas_used = gas;
-                receipts.push(receipt);
+                if crate::bridge_mint::is_bridge_burn_payload(body) && tx.value > charge.balance {
+                    receipts.push(Self::failed_receipt_with_gas(
+                        format!("Insufficient balance to burn {}", tx.value),
+                        gas,
+                    ));
+                    continue;
+                }
+
+                // Governance / staking / bridge: applied afterwards by
+                // governance_store::apply_extrinsics.
+                receipts.push(Self::success_receipt(gas));
                 continue;
             }
 
@@ -811,6 +727,8 @@ impl BlockProducer {
         let mut header = Header::new(parent.hash(), self.current_slot);
         header.base_fee = base_fee;
         header.gas_used = block_gas(&valid_transactions);
+        // Wall-clock seconds, never behind the parent.
+        header.timestamp = unix_now_secs().max(parent.header.timestamp);
         header.extrinsics_root = extrinsics_root;
         header.state_root = state_root;
         header.next_validators_hash = self.next_validators_hash;
@@ -976,6 +894,19 @@ pub fn validate_block(
     }
     if header.parent_hash != parent.hash() {
         return Err("parent hash does not match our tip".into());
+    }
+    if header.timestamp < parent.header.timestamp {
+        return Err(format!(
+            "timestamp {} is before the parent's {}",
+            header.timestamp, parent.header.timestamp
+        ));
+    }
+    let latest_allowed = unix_now_secs().saturating_add(MAX_FUTURE_DRIFT_SECS);
+    if header.timestamp > latest_allowed {
+        return Err(format!(
+            "timestamp {} is more than {}s ahead of our clock",
+            header.timestamp, MAX_FUTURE_DRIFT_SECS
+        ));
     }
     if !header.verify_proposer_signature() {
         return Err("header is not signed by its proposer".into());
@@ -1439,6 +1370,37 @@ mod tests {
         assert!(err.contains("more than once"), "{}", err);
     }
 
+    /// The proposer sets a real timestamp; one before the parent's or far
+    /// ahead of the validator's clock makes the block invalid.
+    #[tokio::test]
+    async fn block_timestamp_is_set_and_bounded() {
+        let (mut producer, _pool) = make_test_setup();
+        let parent = producer.block_executor.latest_block().unwrap();
+        let block = producer.produce_block().await.unwrap();
+        assert!(block.header.timestamp >= unix_now_secs() - 5, "set to the wall clock");
+        assert!(validate_block(&block, &parent, &[], 0, &TEST_ROOT, 1, 30_000_000).is_ok());
+
+        let key = SigningKey::from_bytes(&[1u8; 32]).unwrap();
+        let resign = |mut b: Block, ts: u64| {
+            b.header.timestamp = ts;
+            b.header.signature = key.sign(&b.header.hash());
+            b
+        };
+        let future = resign(block.clone(), unix_now_secs() + MAX_FUTURE_DRIFT_SECS + 60);
+        let err = validate_block(&future, &parent, &[], 0, &TEST_ROOT, 1, 30_000_000)
+            .expect_err("far-future timestamp");
+        assert!(err.contains("ahead"), "{}", err);
+
+        let mut late_parent = parent.clone();
+        late_parent.header.timestamp = block.header.timestamp + 10;
+        let mut child = resign(block, late_parent.header.timestamp - 1);
+        child.header.parent_hash = late_parent.hash();
+        child.header.signature = key.sign(&child.header.hash());
+        let err = validate_block(&child, &late_parent, &[], 0, &TEST_ROOT, 1, 30_000_000)
+            .expect_err("timestamp before the parent");
+        assert!(err.contains("before the parent"), "{}", err);
+    }
+
     /// A tx that does not fit the remaining block gas must be skipped, not
     /// stop block building: the cheap tx behind it still gets in.
     #[tokio::test]
@@ -1707,35 +1669,5 @@ mod tests {
             crate::accounts::load(&chain_store, &sender),
             (10u128.pow(18) - gas, 1)
         );
-    }
-
-    #[test]
-    fn wasm_deploy_tx_registers_module_once() {
-        let evm = EvmExecutor::with_store(Arc::new(InMemoryStore::default()), 1);
-        let chain_store = Arc::new(ChainStore::new(Arc::new(MemDb::new())));
-        let key = ed25519_dalek::SigningKey::from_bytes(&[8u8; 32]);
-        // Smallest valid module: magic + version.
-        let module = b"\0asm\x01\0\0\0".to_vec();
-        let deploy = |nonce: u64| {
-            let mut tx = Transaction::simple_transfer([0; 20], [0; 20], 0, nonce, 1);
-            tx.to = None;
-            tx.payload = [
-                execution::WASM_DEPLOY_PREFIX,
-                b"counter:",
-                module.as_slice(),
-            ]
-            .concat();
-            tx.gas_limit = tx.intrinsic_gas();
-            tx.sign_with(&key);
-            tx
-        };
-        fund(&chain_store, &key);
-        let mut executor = BlockExecutor::new(evm, chain_store.clone());
-        let block = Block::new(Header::new([0; 32], 1), vec![deploy(0), deploy(1)]);
-        let receipts = executor.execute_and_commit(&block).unwrap();
-        assert!(receipts[0].success, "{:?}", receipts[0].revert_reason);
-        assert!(!receipts[1].success, "a name cannot be taken twice");
-        let registry = crate::wasm_registry::WasmRegistry::new(chain_store);
-        assert_eq!(registry.get("counter").unwrap(), Some(module));
     }
 }

@@ -4,7 +4,6 @@
 //! It supports:
 //! - Native execution (simple transfers)
 //! - EVM execution (Ethereum-compatible smart contracts)
-//! - WASM execution (future contract language)
 //! - Parallel execution (for high throughput)
 //! - Account abstraction (ERC-4337 style)
 //! - Gas metering (EIP-1559)
@@ -12,7 +11,6 @@
 //! ## Architecture
 //! - `NativeExecutor`: Simple transfer execution (no smart contracts)
 //! - `EvmExecutor`: Full EVM with persistent state backend
-//! - `WasmExecutor`: WASM-based smart contracts (future)
 //! - `ParallelExecutor`: Rayon-based parallel transaction execution
 
 pub mod account_abstraction;
@@ -21,119 +19,6 @@ pub mod gas;
 pub use evm::EvmExecutor;
 
 use anyhow::{anyhow, Result};
-use wasmtime::{Config, Engine, Linker, Module, Store};
-
-/// Gas budget for WASM execution (fuel units).
-pub const DEFAULT_WASM_FUEL: u64 = 1_000_000;
-
-// ============================================================================
-// WASM Executor (for future contract language support)
-// ============================================================================
-
-/// WASM contract call prefix in transaction payload: `WASM:<name>:<func>:<arg>`
-pub const WASM_TX_PREFIX: &[u8] = b"WASM:";
-/// Deploy a WASM module: payload `WASMDEPLOY:<name>:<module bytes>`.
-pub const WASM_DEPLOY_PREFIX: &[u8] = b"WASMDEPLOY:";
-///
-/// Host key-value storage exposed to WASM contracts (`env.storage_get` / `env.storage_set`).
-pub trait WasmStorage: Send + Sync {
-    fn get(&self, key: i32) -> i32;
-    fn set(&self, key: i32, value: i32);
-}
-
-struct NoopWasmStorage;
-impl WasmStorage for NoopWasmStorage {
-    fn get(&self, _key: i32) -> i32 {
-        0
-    }
-    fn set(&self, _key: i32, _value: i32) {}
-}
-
-/// This allows running WASM-based contracts (alternative to EVM).
-pub struct WasmExecutor {
-    engine: Engine,
-    fuel_limit: u64,
-}
-
-impl WasmExecutor {
-    /// Create a new WASM executor with fuel-based gas metering.
-    pub fn new() -> Result<Self> {
-        Self::with_fuel(DEFAULT_WASM_FUEL)
-    }
-
-    pub fn with_fuel(fuel_limit: u64) -> Result<Self> {
-        let mut config = Config::new();
-        config.consume_fuel(true);
-        let engine = Engine::new(&config)?;
-        Ok(Self { engine, fuel_limit })
-    }
-
-    /// Execute a WASM function
-    pub fn execute(&self, wasm_binary: &[u8], func_name: &str) -> Result<((), u64)> {
-        let module = Module::new(&self.engine, wasm_binary)?;
-        let mut store = Store::new(&self.engine, ());
-        store.set_fuel(self.fuel_limit)?;
-        let linker = Linker::new(&self.engine);
-        let instance = linker.instantiate(&mut store, &module)?;
-        let fuel_before = store.get_fuel().unwrap_or(self.fuel_limit);
-        let func = instance.get_typed_func::<(), ()>(&mut store, func_name)?;
-        func.call(&mut store, ())?;
-        let fuel_after = store.get_fuel().unwrap_or(0);
-        Ok(((), fuel_before.saturating_sub(fuel_after)))
-    }
-
-    /// Execute a WASM function with a single i32 argument and return value.
-    pub fn execute_i32(&self, wasm_binary: &[u8], func_name: &str, arg: i32) -> Result<(i32, u64)> {
-        self.execute_i32_with_storage(
-            wasm_binary,
-            func_name,
-            arg,
-            std::sync::Arc::new(NoopWasmStorage),
-        )
-    }
-
-    /// Execute a WASM function with host storage (`env.storage_get`, `env.storage_set`).
-    pub fn execute_i32_with_storage(
-        &self,
-        wasm_binary: &[u8],
-        func_name: &str,
-        arg: i32,
-        storage: std::sync::Arc<dyn WasmStorage>,
-    ) -> Result<(i32, u64)> {
-        let module = Module::new(&self.engine, wasm_binary)?;
-        let mut store = Store::new(&self.engine, storage);
-        store.set_fuel(self.fuel_limit)?;
-        let mut linker = Linker::new(&self.engine);
-        linker.func_wrap(
-            "env",
-            "storage_get",
-            |caller: wasmtime::Caller<'_, std::sync::Arc<dyn WasmStorage>>, key: i32| -> i32 {
-                caller.data().get(key)
-            },
-        )?;
-        linker.func_wrap(
-            "env",
-            "storage_set",
-            |caller: wasmtime::Caller<'_, std::sync::Arc<dyn WasmStorage>>, key: i32, val: i32| {
-                caller.data().set(key, val);
-            },
-        )?;
-        let instance = linker.instantiate(&mut store, &module)?;
-        let fuel_before = store.get_fuel().unwrap_or(self.fuel_limit);
-        let func = instance.get_typed_func::<i32, i32>(&mut store, func_name)?;
-        let result = func.call(&mut store, arg)?;
-        let fuel_after = store.get_fuel().unwrap_or(0);
-        Ok((result, fuel_before.saturating_sub(fuel_after)))
-    }
-
-    /// Deploy: validate module compiles and return bytecode hash.
-    pub fn validate_module(&self, wasm_binary: &[u8]) -> Result<[u8; 32]> {
-        Module::new(&self.engine, wasm_binary)?;
-        use sha2::{Digest, Sha256};
-        Ok(Sha256::digest(wasm_binary).into())
-    }
-}
-
 // ============================================================================
 // Parallel Executor (for high-throughput block processing)
 // ============================================================================
@@ -177,7 +62,7 @@ impl ParallelExecutor {
         // For now, we just iterate in parallel assuming no conflicts
         // (unsafe but demonstrates the pattern)
         transactions.par_iter().for_each(|_tx| {
-            // Mock execution: spin a bit or call WasmExecutor
+            // Mock execution: spin a bit
             // println!("Executing tx in thread {:?}", std::thread::current().id());
         });
 
@@ -293,7 +178,7 @@ impl NativeExecutor {
         }
 
         let max_gas_cost = tx.gas_limit as u128 * tx.max_fee_per_gas as u128;
-        let total_cost = max_gas_cost + tx.value as u128;
+        let total_cost = max_gas_cost.saturating_add(tx.value);
 
         if check_sender.balance < total_cost {
             return Err(anyhow!(
@@ -309,14 +194,14 @@ impl NativeExecutor {
         // 6. Execute Transfer
         if let Some(to) = tx.to {
             let sender = state.entry(tx.sender).or_default();
-            sender.balance = sender_balance - tx.value as u128;
+            sender.balance = sender_balance - tx.value;
             sender.nonce = sender_nonce + 1;
 
             // Entry API: a self-transfer reads the debited balance.
             let recipient = state.entry(to).or_default();
             recipient.balance = recipient
                 .balance
-                .checked_add(tx.value as u128)
+                .checked_add(tx.value)
                 .ok_or_else(|| anyhow!("Recipient balance overflow"))?;
         } else {
             return Err(anyhow!("Native executor only supports transfers"));
@@ -356,7 +241,6 @@ pub fn init() {
     println!("Execution module initialized");
     println!("  - EVM Executor: available");
     println!("  - Native Executor: available");
-    println!("  - WASM Executor: available (placeholder)");
     println!("  - Parallel Executor: available");
 }
 

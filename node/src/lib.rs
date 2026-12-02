@@ -1,7 +1,6 @@
 pub mod accounts;
 pub mod block_producer;
 pub mod bridge_mint;
-pub mod bridge_queue;
 pub mod circuit_breaker;
 pub mod evm_store;
 pub mod faucet;
@@ -16,4 +15,3 @@ pub mod staking;
 pub mod state_root;
 pub mod test_utils;
 pub mod tx_pool;
-pub mod wasm_registry;

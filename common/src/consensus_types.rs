@@ -10,7 +10,9 @@ use std::collections::HashSet;
 /// validator reusing its key on two networks could be slashed on one with a
 /// pair of votes taken from both.
 pub const VOTE_DOMAIN: &[u8] = b"NEBULA_VOTE_V2";
-pub const PROPOSAL_DOMAIN: &[u8] = b"NEBULA_PROPOSAL_V2";
+///
+/// Proposal V3 also signs `valid_round` (Tendermint's POL round).
+pub const PROPOSAL_DOMAIN: &[u8] = b"NEBULA_PROPOSAL_V3";
 pub const COMMIT_DOMAIN: &[u8] = b"NEBULA_COMMIT_V1";
 pub const VALIDATOR_SET_DOMAIN: &[u8] = b"NEBULA_VALSET_V1";
 
@@ -142,25 +144,116 @@ pub struct Proposal {
     pub block: Block,
     pub signature: Vec<u8>,
     pub proposer: Vec<u8>,
+    /// Tendermint's `validRound`: the round in which `block` got a prevote
+    /// quorum (a proof of lock), re-proposed here. `None` is the paper's -1:
+    /// a fresh block. A validator locked in an earlier round may prevote for
+    /// a re-proposed block only if `valid_round` is at or after its lock and
+    /// it has seen that round's prevote quorum.
+    #[serde(default)]
+    pub valid_round: Option<u64>,
+}
+
+/// Canonical bytes a proposer signs. Only the block's hash is signed, so a
+/// proposal can be proven (e.g. as evidence) without its block.
+fn proposal_signing_bytes(
+    height: u64,
+    round: u64,
+    valid_round: Option<u64>,
+    block_hash: &Hash,
+    proposer: &[u8],
+) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(PROPOSAL_DOMAIN.len() + 120);
+    bytes.extend_from_slice(PROPOSAL_DOMAIN);
+    bytes.extend_from_slice(&consensus_chain_id().to_le_bytes());
+    bytes.extend_from_slice(&height.to_le_bytes());
+    bytes.extend_from_slice(&round.to_le_bytes());
+    match valid_round {
+        Some(vr) => {
+            bytes.push(1);
+            bytes.extend_from_slice(&vr.to_le_bytes());
+        }
+        None => bytes.push(0),
+    }
+    bytes.extend_from_slice(block_hash);
+    bytes.extend_from_slice(&(proposer.len() as u64).to_le_bytes());
+    bytes.extend_from_slice(proposer);
+    bytes
 }
 
 impl Proposal {
     /// Canonical bytes the proposer signs.
     pub fn signing_bytes(&self) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(PROPOSAL_DOMAIN.len() + 104);
-        bytes.extend_from_slice(PROPOSAL_DOMAIN);
-        bytes.extend_from_slice(&consensus_chain_id().to_le_bytes());
-        bytes.extend_from_slice(&self.height.to_le_bytes());
-        bytes.extend_from_slice(&self.round.to_le_bytes());
-        bytes.extend_from_slice(&self.block.hash());
-        bytes.extend_from_slice(&(self.proposer.len() as u64).to_le_bytes());
-        bytes.extend_from_slice(&self.proposer);
-        bytes
+        proposal_signing_bytes(
+            self.height,
+            self.round,
+            self.valid_round,
+            &self.block.hash(),
+            &self.proposer,
+        )
     }
 
     pub fn verify_signature(&self) -> bool {
         crate::crypto::verify_signature(&self.proposer, &self.signing_bytes(), &self.signature)
             .is_ok()
+    }
+
+    /// The signed part of this proposal, without the block.
+    pub fn signed_header(&self) -> SignedProposal {
+        SignedProposal {
+            height: self.height,
+            round: self.round,
+            valid_round: self.valid_round,
+            block_hash: self.block.hash(),
+            proposer: self.proposer.clone(),
+            signature: self.signature.clone(),
+        }
+    }
+}
+
+/// Everything a proposer signs, with the block replaced by its hash: small
+/// enough to put on chain as evidence.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedProposal {
+    pub height: u64,
+    pub round: u64,
+    pub valid_round: Option<u64>,
+    pub block_hash: Hash,
+    pub proposer: Vec<u8>,
+    pub signature: Vec<u8>,
+}
+
+impl SignedProposal {
+    pub fn verify_signature(&self) -> bool {
+        let bytes = proposal_signing_bytes(
+            self.height,
+            self.round,
+            self.valid_round,
+            &self.block_hash,
+            &self.proposer,
+        );
+        crate::crypto::verify_signature(&self.proposer, &bytes, &self.signature).is_ok()
+    }
+}
+
+/// Two different proposals signed by one proposer for the same height and
+/// round: proof of proposer equivocation, slashable like a double vote.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProposalEquivocationEvidence {
+    pub first: SignedProposal,
+    pub second: SignedProposal,
+}
+
+impl ProposalEquivocationEvidence {
+    /// Both are validly signed by the same proposer for the same
+    /// height/round, and differ in what they propose.
+    pub fn is_valid(&self) -> bool {
+        let (a, b) = (&self.first, &self.second);
+        a.proposer == b.proposer
+            && a.height == b.height
+            && a.round == b.round
+            && (a.block_hash != b.block_hash || a.valid_round != b.valid_round)
+            && a.verify_signature()
+            && b.verify_signature()
     }
 }
 

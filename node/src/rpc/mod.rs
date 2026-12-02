@@ -15,7 +15,6 @@
 //! ## CORS
 //! CORS headers are enabled to allow web wallets and explorers to connect.
 
-use crate::bridge_queue::{BridgeUnlockQueue, PendingUnlock};
 use crate::tx_pool::TxPool;
 use common::types::{Block, Transaction};
 use consensus::slashing::SlashingTracker;
@@ -137,8 +136,6 @@ impl RpcServer {
         let bridge_minted: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
         let attestation_pool: Arc<Mutex<attestations::AttestationPool>> =
             Arc::new(Mutex::new(attestations::AttestationPool::default()));
-        let bridge_unlock_queue: Arc<Mutex<BridgeUnlockQueue>> =
-            Arc::new(Mutex::new(BridgeUnlockQueue::new()));
 
         // Rate limiter: requests/second per IP (configurable via node config)
         let rl = NonZeroU32::new(self.rate_limit).unwrap_or(NonZeroU32::MIN.saturating_add(199));
@@ -507,33 +504,6 @@ impl RpcServer {
                 },
             );
 
-        // POST /deploy_wasm — deploy a WASM contract module
-        let deploy_wasm = warp::path("deploy_wasm")
-            .and(dev.clone())
-            .and(with_rate_limit.clone())
-            .and(warp::post())
-            .and(body_limit)
-            .and(warp::body::json())
-            .and(with_dev_signer.clone())
-            .and_then(
-                |_, req: DeployWasmRequest, signer: Option<Arc<DevSigner>>| async move {
-                    handle_deploy_wasm(req, signer).await
-                },
-            );
-
-        // POST /call_wasm — call a deployed WASM contract
-        let call_wasm = warp::path("call_wasm")
-            .and(with_rate_limit.clone())
-            .and(warp::post())
-            .and(body_limit)
-            .and(warp::body::json())
-            .and(with_arc(chain_store.clone()))
-            .and_then(
-                |_, req: CallWasmRequest, chain_store: Arc<ChainStore>| async move {
-                    handle_call_wasm(req, chain_store).await
-                },
-            );
-
         // POST /call_contract — read-only EVM call (eth_call equivalent)
         let call_contract = warp::path("call_contract")
             .and(with_rate_limit.clone())
@@ -553,46 +523,27 @@ impl RpcServer {
             .and(with_rate_limit.clone())
             .and(warp::get())
             .and(with_arc(state_trie.clone()))
-            .and(with_arc(bridge_minted.clone()))
-            .and(with_arc(bridge_unlock_queue.clone()))
+            .and(with_arc(chain_store.clone()))
             .and(warp::any().map(move || chain_id))
             .and_then(
                 |_,
                  state_trie: Arc<Mutex<PatriciaTrie>>,
-                 bridge_minted: Arc<Mutex<HashSet<String>>>,
-                 bridge_unlock_queue: Arc<Mutex<BridgeUnlockQueue>>,
+                 chain_store: Arc<ChainStore>,
                  chain_id: u64| async move {
-                    handle_bridge_status(state_trie, bridge_minted, bridge_unlock_queue, chain_id)
-                        .await
+                    handle_bridge_status(state_trie, chain_store, chain_id).await
                 },
             );
 
-        // GET /bridge/pending_unlocks — relayer queue (Nebula lock → ETH unlock)
-        let bridge_pending_unlocks = warp::path!("bridge" / "pending_unlocks")
+        // GET /bridge/burns?from=<id>&limit=<n> — unlock requests recorded
+        // in consensus by bridge_burn transactions (Nebula → ETH)
+        let bridge_burns = warp::path!("bridge" / "burns")
             .and(with_rate_limit.clone())
             .and(warp::get())
-            .and(with_arc(bridge_unlock_queue.clone()))
-            .and_then(
-                |_, bridge_unlock_queue: Arc<Mutex<BridgeUnlockQueue>>| async move {
-                    handle_bridge_pending_unlocks(bridge_unlock_queue).await
-                },
-            );
-
-        // POST /bridge/unlock/ack — relayer confirms ETH unlock submitted
-        let bridge_unlock_ack = warp::path!("bridge" / "unlock" / "ack")
-            .and(admin.clone())
-            .and(with_rate_limit.clone())
-            .and(warp::post())
-            .and(body_limit)
-            .and(warp::body::json())
-            .and(with_arc(bridge_unlock_queue.clone()))
-            .and_then(
-                |_,
-                 req: BridgeUnlockAckRequest,
-                 bridge_unlock_queue: Arc<Mutex<BridgeUnlockQueue>>| async move {
-                    handle_bridge_unlock_ack(req, bridge_unlock_queue).await
-                },
-            );
+            .and(warp::query::<BridgeBurnsQuery>())
+            .and(with_arc(chain_store.clone()))
+            .and_then(|_, q: BridgeBurnsQuery, chain_store: Arc<ChainStore>| async move {
+                handle_bridge_burns(q, chain_store).await
+            });
 
         // POST /bridge/mint — relayer mint on Nebula after Ethereum lock
         let bridge_mint = warp::path!("bridge" / "mint")
@@ -634,42 +585,15 @@ impl RpcServer {
                 attestations::handle_post_attestation(sub, state_trie, chain_store, pool, chain_id)
             });
 
-        // GET /bridge/attestations/<eth tx hash> — pooled attestations + minted flag
-        let bridge_attestations = warp::path!("bridge" / "attestations" / String)
+        // GET /bridge/attestations/<lock messageId> — pooled attestations + minted flag
+        let bridge_attestations = warp::path!("bridge" / "attestations" / u64)
             .and(with_rate_limit.clone())
             .and(warp::get())
             .and(with_arc(state_trie.clone()))
             .and(with_arc(chain_store.clone()))
             .and(with_arc(attestation_pool.clone()))
-            .and_then(|hash, _, state_trie, chain_store, pool| {
-                attestations::handle_get_attestations(hash, state_trie, chain_store, pool)
-            });
-
-        // POST /bridge/unlock — relayer unlock on Ethereum after Nebula lock
-        let bridge_unlock = warp::path!("bridge" / "unlock")
-            .and(admin.clone())
-            .and(with_rate_limit.clone())
-            .and(warp::post())
-            .and(body_limit)
-            .and(warp::body::json())
-            .and(with_arc(chain_store.clone()))
-            .and(with_arc(bridge_unlock_queue.clone()))
-            .and_then(
-                |_,
-                 req: BridgeUnlockRequest,
-                 chain_store: Arc<ChainStore>,
-                 bridge_unlock_queue: Arc<Mutex<BridgeUnlockQueue>>| async move {
-                    handle_bridge_unlock(req, chain_store, bridge_unlock_queue).await
-                },
-            );
-
-        // GET /wasm/contracts — list deployed WASM contracts
-        let wasm_contracts = warp::path!("wasm" / "contracts")
-            .and(with_rate_limit.clone())
-            .and(warp::get())
-            .and(with_arc(chain_store.clone()))
-            .and_then(|_, chain_store: Arc<ChainStore>| async move {
-                handle_list_wasm(chain_store).await
+            .and_then(|id, _, state_trie, chain_store, pool| {
+                attestations::handle_get_attestations(id, state_trie, chain_store, pool)
             });
 
         // ====================================================================
@@ -702,9 +626,7 @@ impl RpcServer {
             .or(bridge_mint)
             .or(bridge_attest)
             .or(bridge_attestations)
-            .or(bridge_unlock)
-            .or(bridge_pending_unlocks)
-            .or(bridge_unlock_ack)
+            .or(bridge_burns)
             .or(fee_history)
             .or(validators)
             .or(staking_info)
@@ -716,9 +638,6 @@ impl RpcServer {
             .or(runtime_propose)
             .or(runtime_approve)
             .or(faucet_request)
-            .or(deploy_wasm)
-            .or(call_wasm)
-            .or(wasm_contracts)
             .or(metrics_route)
             .or(health)
             .or(connect_peer)

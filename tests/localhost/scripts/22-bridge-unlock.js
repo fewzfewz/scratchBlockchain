@@ -1,64 +1,61 @@
 #!/usr/bin/env node
 /**
- * Nebula → ETH bridge unlock flow: lock NBL on vault, relayer calls POST /bridge/unlock.
+ * Nebula → ETH: a bridge_burn transaction burns NBL and consensus records an
+ * unlock request (GET /bridge/burns) for the relayers to confirm on Bridge.sol.
+ * A burn may not exceed what the bridge has minted from Ethereum locks.
  */
 const { fetchJson, sleep, passBanner, failAndExit } = require('./lib/helpers');
 const { fundAddress } = require('./lib/faucet');
-const { adminHeaders } = require('./lib/tx-sign');
-const { submitLockTx, generateWallet } = require('./lib/bridge-tx');
+const { submitBurnTx, generateWallet } = require('./lib/bridge-tx');
+
+const API = 'http://localhost:8545';
 
 async function waitReceipt(hash) {
   const clean = hash.replace(/^0x/, '');
   for (let i = 0; i < 20; i++) {
     await sleep(2500);
     try {
-      const rec = await fetchJson(`http://localhost:8545/tx/${clean}`);
-      if (rec.receipt?.success) return rec.receipt;
+      const rec = await fetchJson(`${API}/tx/${clean}`);
+      if (rec.receipt) return rec.receipt;
     } catch {
       /* pending */
     }
   }
-  throw new Error('Lock transaction receipt not found');
+  throw new Error('Burn transaction receipt not found');
 }
 
 async function test22_BridgeUnlock() {
-  console.log('🧪 Test 6.2: Nebula Lock → ETH Unlock Flow\n');
+  console.log('🧪 Test 6.2: Nebula Burn → ETH Unlock Request\n');
   try {
     const wallet = generateWallet();
     const ethRecipient = '0x742d35Cc6634C0532925a3b844Bc9e7595f2bD18';
     await fundAddress(wallet.address);
 
-    console.log(`1. Locking NBL from ${wallet.address.slice(0, 10)}...`);
-    const lockHash = await submitLockTx(wallet, ethRecipient, 1_000_000_000_000_000_000n);
-    console.log(`   Lock tx: ${lockHash.slice(0, 18)}...`);
+    const before = await fetchJson(`${API}/bridge/status`);
+    const minted = BigInt(before.total_minted || '0');
+    const amount = minted > 0n ? (minted < 10n ** 15n ? minted : 10n ** 15n) : 10n ** 15n;
 
-    await waitReceipt(lockHash);
-    console.log('2. ✅ Nebula lock confirmed');
+    console.log(`1. Burning ${amount} wei from ${wallet.address.slice(0, 10)}... (bridged supply ${minted})`);
+    const hash = await submitBurnTx(wallet, ethRecipient, amount);
+    const receipt = await waitReceipt(hash);
 
-    const unlock = await fetchJson('http://localhost:8545/bridge/unlock', {
-      method: 'POST',
-      headers: adminHeaders(),
-      body: JSON.stringify({
-        nebula_tx_hash: lockHash.startsWith('0x') ? lockHash : `0x${lockHash}`,
-        eth_recipient: ethRecipient,
-      }),
-    });
-
-    if (unlock.error) throw new Error(unlock.error);
-    if (unlock.status !== 'unlock_queued') throw new Error(`Unexpected status: ${unlock.status}`);
-    console.log(`3. ✅ Unlock queued for ${unlock.eth_recipient.slice(0, 10)}...`);
-
-    const pending = await fetchJson('http://localhost:8545/bridge/pending_unlocks');
-    if ((pending.count || 0) < 1) throw new Error('No pending unlocks in queue');
-    console.log(`4. ✅ Pending unlocks: ${pending.count}`);
-
-    const status = await fetchJson('http://localhost:8545/bridge/status');
-    if ((status.pending_unlocks || 0) < 1) {
-      throw new Error('bridge/status pending_unlocks not incremented');
+    if (minted === 0n) {
+      // Nothing was bridged in, so nothing can be sent back.
+      if (receipt.success) throw new Error('burn above the bridged supply succeeded');
+      console.log('2. ✅ Burn above the bridged supply refused');
+      passBanner('Nebula Burn → ETH Unlock (no bridged supply)');
+      return;
     }
-    console.log(`5. ✅ Bridge status: ${status.pending_unlocks} pending`);
+    if (!receipt.success) throw new Error(`burn failed: ${receipt.error || JSON.stringify(receipt)}`);
+    console.log('2. ✅ Burn finalized');
 
-    passBanner('Nebula Lock → ETH Unlock');
+    const { burns = [] } = await fetchJson(`${API}/bridge/burns?from=${before.burns + 1}`);
+    const rec = burns.find((b) => b.eth_recipient.toLowerCase() === ethRecipient.toLowerCase());
+    if (!rec) throw new Error('No unlock request recorded for the burn');
+    if (BigInt(rec.amount) !== amount) throw new Error(`recorded ${rec.amount}, burned ${amount}`);
+    console.log(`3. ✅ Unlock request #${rec.id} recorded for ${rec.eth_recipient.slice(0, 10)}...`);
+
+    passBanner('Nebula Burn → ETH Unlock');
   } catch (e) {
     failAndExit(e);
   }

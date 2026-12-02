@@ -30,7 +30,8 @@ export interface Transaction {
   maxPriorityFeePerGas: number;
   chainId: number | null;
   to: Address | null;
-  value: number;
+  /** Wei, as a decimal string (u128). */
+  value: string;
   hash?: HexString;
 }
 

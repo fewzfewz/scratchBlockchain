@@ -339,20 +339,6 @@ export class ModularClient extends EventEmitter {
     return response.events || [];
   }
 
-  // WASM contracts
-  async deployWasm(name: string, wasmBase64: string): Promise<any> {
-    return await this.provider.request("deploy_wasm", [{ name, wasm: wasmBase64 }]);
-  }
-
-  async callWasm(name: string, func: string, arg: number = 0): Promise<any> {
-    return await this.provider.request("call_wasm", [{ name, func, arg }]);
-  }
-
-  async listWasmContracts(): Promise<string[]> {
-    const response = await this.provider.request("list_wasm_contracts");
-    return response.contracts || [];
-  }
-
   // Account abstraction & MEV
   async submitUserOperation(op: Record<string, unknown>): Promise<any> {
     return await this.provider.request("submit_user_operation", [op]);

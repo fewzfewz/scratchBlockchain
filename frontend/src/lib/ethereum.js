@@ -148,7 +148,7 @@ export async function fetchEthBlockNumber(rpcUrl) {
   return client.getBlockNumber()
 }
 
-export async function requestNebulaMint({ recipient, amount, ethTxHash, ethRpcUrl, ethBridgeAddress }) {
+export async function requestNebulaMint({ recipient, amount, ethTxHash }) {
   const base = getApiUrl()
   const r = await window.fetch(`${base}/bridge/mint`, {
     method: 'POST',
@@ -157,8 +157,6 @@ export async function requestNebulaMint({ recipient, amount, ethTxHash, ethRpcUr
       recipient,
       amount: amount?.toString(),
       eth_tx_hash: ethTxHash,
-      eth_rpc_url: ethRpcUrl || getEthRpcUrl(),
-      eth_bridge_address: ethBridgeAddress || getBridgeAddress(),
     }),
   })
   const d = await r.json()
@@ -173,11 +171,33 @@ export async function fetchBridgeStatus() {
   return r.json()
 }
 
-/** Relayer attestations pooled on the node for one Ethereum lock. */
+// keccak256("TokensLocked(uint64,address,address,uint256,bytes32)")
+const TOKENS_LOCKED_TOPIC = '0x1b3a88149ad03e75e48758d7d1b76a639a6883d27b6949badde69a6033bd90de'
+
+/** The bridge `messageId`s of the locks in one Ethereum transaction. */
+export async function lockMessageIds(ethTxHash, rpcUrl = getEthRpcUrl(), bridge = getBridgeAddress()) {
+  const receipt = await createEthPublicClient(rpcUrl).getTransactionReceipt({ hash: ethTxHash })
+  return (receipt.logs || [])
+    .filter((l) => (!bridge || l.address.toLowerCase() === bridge.toLowerCase())
+      && l.topics?.[0]?.toLowerCase() === TOKENS_LOCKED_TOPIC)
+    .map((l) => BigInt(l.topics[1]).toString())
+}
+
+/** Relayer attestations pooled on the node for the (first) lock of an Ethereum tx. */
 export async function fetchLockAttestations(ethTxHash) {
+  const [id] = await lockMessageIds(ethTxHash)
+  if (id === undefined) throw new Error('No bridge lock in this transaction')
   const base = getApiUrl()
-  const r = await window.fetch(`${base}/bridge/attestations/${ethTxHash}`)
+  const r = await window.fetch(`${base}/bridge/attestations/${id}`)
   if (!r.ok) throw new Error('Attestation status unavailable')
+  return r.json()
+}
+
+/** Unlock requests recorded on Nebula by bridge_burn transactions. */
+export async function fetchBridgeBurns(from = 1, limit = 500) {
+  const base = getApiUrl()
+  const r = await window.fetch(`${base}/bridge/burns?from=${from}&limit=${limit}`)
+  if (!r.ok) throw new Error('Bridge burns unavailable')
   return r.json()
 }
 

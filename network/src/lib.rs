@@ -28,10 +28,13 @@
 //! ```
 
 mod behaviour;
+pub mod ip_limits;
+pub mod node_key;
 pub mod peer_store;
 pub mod protocol;
 pub mod rate_limiter;
 pub mod reputation;
+mod scoring;
 pub mod sync;
 mod transport;
 pub mod validate;
@@ -46,8 +49,8 @@ use libp2p::{
     identity,
     kad::{store::MemoryStore, Behaviour as Kademlia, Config as KademliaConfig},
     request_response::{self, ProtocolSupport, ResponseChannel},
-    swarm::{Config, SwarmEvent},
-    Multiaddr, PeerId, Swarm,
+    swarm::{Config, ConnectionId, SwarmEvent},
+    Multiaddr, PeerId, StreamProtocol, Swarm,
 };
 use protocol::{BlockExchangeProtocol, BlockRequest, BlockResponse};
 use rate_limiter::{MessageType, RateLimitConfig, RateLimiter};
@@ -55,7 +58,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::iter;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -266,7 +269,15 @@ pub struct NetworkService {
     /// Empty until the node sends `SetValidatorSet` (then nothing is
     /// filtered, so a node still starting up does not drop consensus).
     validator_keys: HashSet<Vec<u8>>,
+
+    /// Inbound connection caps per IP / subnet, and the IP each counted
+    /// inbound connection was charged to.
+    ip_limits: ip_limits::IpLimits,
+    inbound_ips: HashMap<ConnectionId, IpAddr>,
 }
+
+/// Kademlia protocol of this network (not the public IPFS DHT's).
+const KAD_PROTOCOL: &str = "/nebula/kad/1.0.0";
 
 /// Return type for network service initialization
 pub type NetworkServiceInit = (
@@ -289,8 +300,12 @@ impl NetworkService {
         bootstrap_nodes: Vec<String>,
         peer_store_path: &str,
     ) -> Result<NetworkServiceInit, Box<dyn Error>> {
-        // Generate or load local key pair
-        let local_key = identity::Keypair::generate_ed25519();
+        // Load (or create once) the node's identity, next to the peer store,
+        // so the peer id survives restarts.
+        let data_dir = std::path::Path::new(peer_store_path)
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."));
+        let local_key: identity::Keypair = node_key::load_or_create(&data_dir.join("node_key"))?;
         let local_peer_id = PeerId::from(local_key.public());
         info!("🆔 Local peer id: {}", local_peer_id);
 
@@ -327,12 +342,21 @@ impl NetworkService {
         gossipsub.subscribe(&block_topic)?;
         gossipsub.subscribe(&consensus_topic)?;
 
+        // Peers that send invalid messages lose score and are pushed out of
+        // the mesh (see `scoring`).
+        let (score_params, score_thresholds) =
+            scoring::params(&[TRANSACTION_TOPIC, BLOCK_TOPIC, CONSENSUS_TOPIC]);
+        gossipsub
+            .with_peer_score(score_params, score_thresholds)
+            .map_err(|e| format!("Invalid peer score parameters: {}", e))?;
+
         info!("📡 Subscribed to topics: tx, block, consensus");
 
         // ====================================================================
         // Kademlia Configuration - For peer discovery
         // ====================================================================
-        let kademlia_config = KademliaConfig::default();
+        let mut kademlia_config = KademliaConfig::default();
+        kademlia_config.set_protocol_names(vec![StreamProtocol::new(KAD_PROTOCOL)]);
         let kademlia_store = MemoryStore::new(local_peer_id);
         let kademlia = Kademlia::with_config(local_peer_id, kademlia_store, kademlia_config);
 
@@ -422,6 +446,8 @@ impl NetworkService {
             bytes_rx: 0,
             bytes_tx: 0,
             validator_keys: HashSet::new(),
+            ip_limits: ip_limits::IpLimits::default(),
+            inbound_ips: HashMap::new(),
         };
 
         // Attempt to connect to known peers immediately
@@ -444,6 +470,30 @@ impl NetworkService {
                 e
             );
         }
+    }
+
+    /// Lower a peer's reputation, mirror it into its gossipsub score, and
+    /// disconnect it once it is banned.
+    fn penalize(&mut self, peer: PeerId, severity: i32) {
+        self.reputation.report_bad_behavior(peer, severity);
+        self.sync_app_score(peer);
+        if self.reputation.is_banned(&peer) {
+            info!("🚫 Disconnecting banned peer {}", peer);
+            let _ = self.swarm.disconnect_peer_id(peer);
+        }
+    }
+
+    fn reward(&mut self, peer: PeerId) {
+        self.reputation.report_good_behavior(peer);
+        self.sync_app_score(peer);
+    }
+
+    fn sync_app_score(&mut self, peer: PeerId) {
+        let score = f64::from(self.reputation.get_score(&peer));
+        self.swarm
+            .behaviour_mut()
+            .gossipsub
+            .set_application_score(&peer, score);
     }
 
     /// Run the network service main loop
@@ -568,6 +618,21 @@ impl NetworkService {
                         "📥 Block request from {}: height {} limit {}",
                         peer, request.start_height, request.limit
                     );
+                    // Serving a request reads and encodes up to a batch of
+                    // blocks: cap the rate per peer. Dropping the channel
+                    // fails the request on the peer's side.
+                    let limited = {
+                        let mut limiter = self.rate_limiter.lock().await;
+                        limiter
+                            .check_and_consume(&peer, MessageType::BlockRequest)
+                            .is_err()
+                    };
+                    if limited || self.reputation.is_banned(&peer) {
+                        debug!("⏱️ Dropping block request from {}", peer);
+                        drop(channel);
+                        self.penalize(peer, 2);
+                        return;
+                    }
 
                     self.emit(NetworkEvent::BlockRequestReceived {
                         peer,
@@ -615,8 +680,26 @@ impl NetworkService {
             // Connection Events (tracking peer connections)
             // ================================================================
             SwarmEvent::ConnectionEstablished {
-                peer_id, endpoint, ..
+                peer_id,
+                connection_id,
+                endpoint,
+                ..
             } => {
+                if self.reputation.is_banned(&peer_id) {
+                    debug!("🚫 Closing connection from banned peer {}", peer_id);
+                    self.swarm.close_connection(connection_id);
+                    return;
+                }
+                if !endpoint.is_dialer() {
+                    if let Some(ip) = ip_limits::ip_of(endpoint.get_remote_address()) {
+                        if !self.ip_limits.try_add(ip) {
+                            debug!("Too many inbound connections from {}; closing", ip);
+                            self.swarm.close_connection(connection_id);
+                            return;
+                        }
+                        self.inbound_ips.insert(connection_id, ip);
+                    }
+                }
                 info!("🔗 Connection established with peer: {}", peer_id);
 
                 // Only an address we dialed is the peer's listen address. On
@@ -637,7 +720,15 @@ impl NetworkService {
                 }
             }
 
-            SwarmEvent::ConnectionClosed { peer_id, cause, .. } => {
+            SwarmEvent::ConnectionClosed {
+                peer_id,
+                connection_id,
+                cause,
+                ..
+            } => {
+                if let Some(ip) = self.inbound_ips.remove(&connection_id) {
+                    self.ip_limits.remove(ip);
+                }
                 info!("🔌 Connection closed with peer {}: {:?}", peer_id, cause);
             }
 
@@ -706,17 +797,17 @@ impl NetworkService {
                     Ok(tx_msg) => tx_msg.transaction,
                     Err(e) => {
                         warn!("Failed to deserialize transaction: {}", e);
-                        self.reputation.report_bad_behavior(source, 10);
+                        self.penalize(source, 10);
                         return Reject;
                     }
                 };
                 if let Err(e) = validate::transaction(&tx) {
                     warn!("Rejecting gossiped transaction from {}: {}", source, e);
-                    self.reputation.report_bad_behavior(source, 20);
+                    self.penalize(source, 20);
                     return Reject;
                 }
                 debug!("💰 Received transaction from {}", source);
-                self.reputation.report_good_behavior(source);
+                self.reward(source);
                 self.emit(NetworkEvent::TransactionReceived(tx));
                 Accept
             }
@@ -725,7 +816,7 @@ impl NetworkService {
                 Ok(block_msg) => {
                     if let Err(e) = validate::block(&block_msg.block) {
                         warn!("Rejecting gossiped block from {}: {}", source, e);
-                        self.reputation.report_bad_behavior(source, 20);
+                        self.penalize(source, 20);
                         return Reject;
                     }
                     info!(
@@ -740,7 +831,7 @@ impl NetworkService {
                 }
                 Err(e) => {
                     warn!("Failed to deserialize block: {}", e);
-                    self.reputation.report_bad_behavior(source, 10);
+                    self.penalize(source, 10);
                     Reject
                 }
             },
@@ -763,7 +854,7 @@ impl NetworkService {
                     Ok(msg) => {
                         if let Err(e) = validate::consensus_message(&msg) {
                             warn!("Rejecting consensus message from {}: {}", source, e);
-                            self.reputation.report_bad_behavior(source, 20);
+                            self.penalize(source, 20);
                             return Reject;
                         }
                         if !self.signed_by_validator(&msg) {
@@ -780,7 +871,7 @@ impl NetworkService {
                     }
                     Err(e) => {
                         warn!("Failed to deserialize consensus message: {}", e);
-                        self.reputation.report_bad_behavior(source, 10);
+                        self.penalize(source, 10);
                         Reject
                     }
                 }

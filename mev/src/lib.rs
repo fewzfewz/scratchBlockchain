@@ -662,7 +662,7 @@ impl ThresholdEncryption {
         use aes_gcm::aead::{Aead, KeyInit};
         use aes_gcm::{Aes256Gcm, Nonce};
 
-        let tx_bytes = bincode::serialize(tx).unwrap_or_default();
+        let tx_bytes = common::wire::encode(tx).unwrap_or_default();
         let master_secret: [u8; 32] = rand::thread_rng().gen();
 
         let key = aes_gcm::Key::<Aes256Gcm>::from_slice(&master_secret);
@@ -815,7 +815,7 @@ impl ThresholdEncryption {
             .decrypt(aes_nonce, ciphertext)
             .map_err(|e| format!("AES decrypt failed: {}", e))?;
 
-        match bincode::deserialize::<Transaction>(&decrypted_bytes) {
+        match common::wire::decode::<Transaction>(&decrypted_bytes) {
             Ok(tx) => {
                 self.decrypted_txs.push_back(tx);
                 self.encrypted_txs.remove(&nonce);

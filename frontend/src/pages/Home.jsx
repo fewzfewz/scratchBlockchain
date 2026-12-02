@@ -4,7 +4,7 @@ import { motion } from 'framer-motion'
 import { TabGroup, TabList, Tab, TabPanels, TabPanel } from '@headlessui/react'
 import {
   Compass, Wallet, Droplets, Vote, BookOpen, FileCode, ArrowRight, Shield, Zap, Layers,
-  Cpu, GitBranch, Image, Rocket, Package, FileJson, CheckCircle2, Timer, Network,
+  GitBranch, Image, Rocket, Package, FileJson, CheckCircle2, Timer, Network,
   Sparkles, Terminal, Activity, Copy, Check, Bot, Coins,
 } from 'lucide-react'
 import PageShell from '../components/PageShell.jsx'
@@ -49,9 +49,9 @@ const PRODUCTS = [
   {
     to: '/deploy',
     icon: Rocket,
-    title: 'EVM & WASM Deploy',
-    desc: 'Ship Solidity ERC-20/721 contracts or high-speed Rust/WASM modules.',
-    tag: 'Dual VM',
+    title: 'EVM Deploy',
+    desc: 'Ship Solidity ERC-20/721 contracts to the EVM.',
+    tag: 'EVM',
     chip: 'from-fuchsia-600 to-pink-500',
   },
   {
@@ -67,7 +67,6 @@ const PRODUCTS = [
 const MORE = [
   { to: '/wallet', icon: Wallet, label: 'Wallet' },
   { to: '/nft', icon: Image, label: 'NFTs' },
-  { to: '/wasm', icon: Cpu, label: 'WASM' },
   { to: '/faucet', icon: Droplets, label: 'Faucet' },
   { to: '/sdk', icon: Package, label: 'SDKs' },
   { to: '/api-docs', icon: FileJson, label: 'API Docs' },
@@ -77,7 +76,7 @@ const MORE = [
 const FACTS = [
   { icon: Shield, value: '>2/3', label: 'BFT stake quorum', note: 'Single-round deterministic finality' },
   { icon: Timer, value: '<1 s', label: 'Block finality', note: 'Zero forks, zero reorgs' },
-  { icon: Zap, value: '~9k/s', label: 'Transfers per core', note: 'Rust revm + wasmtime execution' },
+  { icon: Zap, value: '~9k/s', label: 'Transfers per core', note: 'Rust revm execution' },
   { icon: Network, value: '2-of-3', label: 'Bridge relayer threshold', note: 'Verified in node consensus' },
 ]
 
@@ -251,7 +250,7 @@ docker run -d -p 26656:26656 -p 8545:8545 \\
             variants={fadeUp}
             className="mt-5 text-base sm:text-lg text-slate-600 dark:text-slate-300 max-w-xl leading-relaxed"
           >
-            Sub-second BFT finality, dual EVM + WASM smart contracts, an on-chain AMM, and published JavaScript &amp; Python SDKs — all connected live to the Nebula network.
+            Sub-second BFT finality, EVM smart contracts, an on-chain AMM, and published JavaScript &amp; Python SDKs — all connected live to the Nebula network.
           </motion.p>
 
           <motion.div custom={3} variants={fadeUp} className="mt-7 flex flex-wrap gap-3">
@@ -547,7 +546,7 @@ docker run -d -p 26656:26656 -p 8545:8545 \\
             ))}
           </div>
           <div className="mt-10 pt-6 border-t border-slate-200 dark:border-slate-800 flex flex-wrap gap-x-8 gap-y-2 text-xs text-slate-500">
-            <span className="inline-flex items-center gap-1.5"><FileCode className="w-3.5 h-3.5" /> Rust · libp2p · revm · wasmtime</span>
+            <span className="inline-flex items-center gap-1.5"><FileCode className="w-3.5 h-3.5" /> Rust · libp2p · revm</span>
             <span>LtHash + Patricia state root</span>
             <span>Stake-weighted proposers</span>
             <span>Participation-based rewards</span>

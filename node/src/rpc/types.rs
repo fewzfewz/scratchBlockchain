@@ -53,7 +53,8 @@ pub(super) struct TxHistoryEntry {
     pub(super) block_height: u64,
     pub(super) sender: String,
     pub(super) to: Option<String>,
-    pub(super) value: u64,
+    #[serde(with = "common::amount")]
+    pub(super) value: u128,
     pub(super) nonce: u64,
     pub(super) is_contract_creation: bool,
     pub(super) status: Option<String>,
@@ -182,39 +183,33 @@ pub(super) struct BridgeMintRequest {
     pub(super) recipient: String,
     pub(super) amount: Option<String>,
     pub(super) eth_tx_hash: Option<String>,
-    /// Ignored: the node only trusts its own `ETH_RPC_URL`.
-    pub(super) eth_rpc_url: Option<String>,
-    pub(super) eth_bridge_address: Option<String>,
+    /// Which lock of the transaction (its `messageId`), if it has several.
+    pub(super) message_id: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
-pub(super) struct BridgeUnlockRequest {
-    pub(super) nebula_tx_hash: String,
-    pub(super) eth_recipient: Option<String>,
-    pub(super) eth_rpc_url: Option<String>,
-    #[allow(dead_code)] // accepted for API compatibility; not used yet
-    pub(super) eth_bridge_address: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-pub(super) struct BridgeUnlockAckRequest {
-    pub(super) nebula_tx_hash: String,
-    pub(super) eth_tx_hash: Option<String>,
+pub(super) struct BridgeBurnsQuery {
+    /// First burn id to return (burn ids start at 1).
+    pub(super) from: Option<u64>,
+    pub(super) limit: Option<u64>,
 }
 
 #[derive(Debug, Serialize)]
 pub(super) struct BridgeStatusResponse {
-    pub(super) vault_address: String,
     pub(super) defi_pool_address: String,
     pub(super) validators_count: usize,
     pub(super) relayers_ready: bool,
-    /// Size of the genesis relayer set and the attestations a mint needs.
+    /// Size of the relayer set and the attestations a mint needs.
     pub(super) relayer_count: usize,
     pub(super) relayer_threshold: u32,
+    /// The Ethereum chain and `Bridge.sol` the relayer set attests for.
+    pub(super) eth_chain_id: u64,
+    pub(super) eth_bridge: String,
     pub(super) eth_rpc_configured: bool,
-    pub(super) processed_mints: usize,
-    pub(super) processed_unlocks: usize,
-    pub(super) pending_unlocks: usize,
+    /// Minted from Ethereum locks and not yet burned back (wei).
+    pub(super) total_minted: String,
+    /// Unlock requests recorded by `bridge_burn` transactions.
+    pub(super) burns: u64,
     pub(super) chain_id: u64,
 }
 
@@ -233,17 +228,3 @@ pub(super) struct MevRevealRequest {
     pub(super) commitment: String,
 }
 
-#[derive(Debug, Deserialize)]
-pub(super) struct DeployWasmRequest {
-    pub(super) name: String,
-    /// Base64-encoded WASM module bytes
-    pub(super) wasm: String,
-}
-
-#[derive(Debug, Deserialize)]
-pub(super) struct CallWasmRequest {
-    pub(super) name: String,
-    pub(super) func: String,
-    #[serde(default)]
-    pub(super) arg: i32,
-}

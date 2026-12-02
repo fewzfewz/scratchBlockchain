@@ -8,11 +8,20 @@ const u64le = (v) => {
   return b;
 };
 
+/** 16-byte little-endian u128 (tx `value`). */
+const u128le = (v) => {
+  const n = BigInt(v);
+  const b = Buffer.alloc(16);
+  b.writeBigUInt64LE(n & 0xffffffffffffffffn, 0);
+  b.writeBigUInt64LE(n >> 64n, 8);
+  return b;
+};
+
 function txHash(tx) {
   const payload = Buffer.from(tx.payload || []);
   const hasTo = Array.isArray(tx.to) ? tx.to.length > 0 : !!tx.to;
   const parts = [
-    Buffer.from('NEBULA_TX_V1'),
+    Buffer.from('NEBULA_TX_V2'),
     Buffer.from(tx.sender.slice(0, 20)),
     u64le(tx.nonce),
     Buffer.from(tx.public_key),
@@ -23,7 +32,7 @@ function txHash(tx) {
     u64le(tx.max_priority_fee_per_gas),
     tx.chain_id != null ? Buffer.concat([Buffer.of(1), u64le(tx.chain_id)]) : Buffer.of(0),
     hasTo ? Buffer.concat([Buffer.of(1), Buffer.from(tx.to.slice(0, 20))]) : Buffer.of(0),
-    u64le(tx.value),
+    u128le(tx.value),
   ];
   return crypto.createHash('sha256').update(Buffer.concat(parts)).digest();
 }

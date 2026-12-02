@@ -69,7 +69,7 @@ fn create_valid_transaction(nonce: u64, signing_key: &SigningKey) -> Transaction
         max_priority_fee_per_gas: 1_000_000_000,
         chain_id: Some(1),
         to: Some(recipient),
-        value: amount as u64,
+        value: amount as u128,
     };
 
     let message = tx.hash();

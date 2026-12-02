@@ -81,7 +81,6 @@ export class HttpProvider implements Provider {
       get_delegations: "/delegations/",
       get_validators: "/validators",
       get_slashing_events: "/slashing/events",
-      list_wasm_contracts: "/wasm/contracts",
       pending_user_ops: "/user_operations/pending",
     };
 
@@ -92,8 +91,6 @@ export class HttpProvider implements Provider {
       connect_peer: "/connect_peer",
       estimate_gas: "/estimate_gas",
       faucet_request: "/faucet/request",
-      deploy_wasm: "/deploy_wasm",
-      call_wasm: "/call_wasm",
       submit_user_operation: "/submit_user_operation",
       mev_commit: "/mev/commit",
       mev_reveal: "/mev/reveal",

@@ -281,7 +281,7 @@ export default function DocsPage() {
             <section>
               <h2 className="text-2xl sm:text-3xl font-semibold text-slate-900 dark:text-white mb-4 break-words">Introduction to Nebula</h2>
               <p className="text-lg text-blue-600 dark:text-blue-300 mb-4">A high-performance, modular blockchain built in Rust.</p>
-              <p className="text-slate-600 dark:text-slate-400 mb-8 leading-relaxed">Nebula is designed for scalability and flexibility, with EVM and WASM execution, BFT consensus where a block is final as soon as validators holding more than 2/3 of the stake commit it, and a relayer-secured Ethereum bridge.</p>
+              <p className="text-slate-600 dark:text-slate-400 mb-8 leading-relaxed">Nebula is designed for scalability and flexibility, with EVM execution, BFT consensus where a block is final as soon as validators holding more than 2/3 of the stake commit it, and a relayer-secured Ethereum bridge.</p>
               <div className="grid md:grid-cols-3 gap-4">
                 {[
                   { icon: Zap, title: 'High Performance', desc: 'Sub-second finality and about 9k transfers per second of execution per core.' },

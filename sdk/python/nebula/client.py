@@ -107,14 +107,12 @@ class NebulaClient:
     def deploy_wasm(self, name: str, wasm_base64: str) -> Any:
         return self.post("/deploy_wasm", {"name": name, "wasm": wasm_base64})
 
-    def call_wasm(self, name: str, func: str, arg: int = 0) -> Any:
-        return self.post("/call_wasm", {"name": name, "func": func, "arg": arg})
-
     def submit_user_operation(self, op: dict[str, Any]) -> Any:
         return self.post("/submit_user_operation", op)
 
     def bridge_mint(self, payload: dict[str, Any]) -> Any:
         return self.post("/bridge/mint", payload)
 
-    def bridge_unlock(self, payload: dict[str, Any]) -> Any:
-        return self.post("/bridge/unlock", payload)
+    def bridge_burns(self, start: int = 1, limit: int = 100) -> Any:
+        """Unlock requests recorded by bridge_burn transactions."""
+        return self.get(f"/bridge/burns?from={start}&limit={limit}")

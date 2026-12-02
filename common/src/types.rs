@@ -10,13 +10,15 @@ pub type PublicKey = [u8; 32];
 
 /// Domain tags keep transaction and header hashes from ever colliding with each
 /// other (or with any other signed message), and version the encodings.
-pub const TX_DOMAIN: &[u8] = b"NEBULA_TX_V1";
+/// V2: `value` is a u128 (16 little-endian bytes in the hash), was a u64.
+pub const TX_DOMAIN: &[u8] = b"NEBULA_TX_V2";
 
 /// Largest block, as encoded on the wire (JSON). Proposals and blocks are
 /// gossiped whole, so this must stay below the gossip message limit; a block
 /// over it would be dropped by every peer and its round could never finish.
 pub const MAX_BLOCK_BYTES: usize = 1024 * 1024;
-pub const HEADER_DOMAIN: &[u8] = b"NEBULA_HEADER_V1";
+/// V2 adds `timestamp`.
+pub const HEADER_DOMAIN: &[u8] = b"NEBULA_HEADER_V2";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Header {
@@ -29,6 +31,12 @@ pub struct Header {
     pub signature: Signature,
     pub gas_used: u64, // Total gas used in block
     pub base_fee: u64, // Base fee per gas (EIP-1559)
+    /// Block time, UNIX seconds, chosen by the proposer. Never below the
+    /// parent's and at most `MAX_FUTURE_DRIFT_SECS` ahead of a validator's
+    /// clock (`validate_block`). The EVM's `TIMESTAMP`, which used to be 1
+    /// for every block.
+    #[serde(default)]
+    pub timestamp: u64,
     /// Hash of `Block::last_commit` (zero when there is none), so the
     /// previous block's precommits are fixed by this header's signature.
     #[serde(default)]
@@ -59,6 +67,7 @@ impl Header {
             signature: vec![],
             gas_used: 0,
             base_fee: 1_000_000_000, // 1 Gwei default
+            timestamp: 0,
             last_commit_hash: [0; 32],
             proposer: [0; 32],
             next_validators_hash: [0; 32],
@@ -78,6 +87,7 @@ impl Header {
         hasher.update(self.validator_set_id.to_le_bytes());
         hasher.update(self.gas_used.to_le_bytes());
         hasher.update(self.base_fee.to_le_bytes());
+        hasher.update(self.timestamp.to_le_bytes());
         hasher.update(self.last_commit_hash);
         hasher.update(self.proposer);
         hasher.update(self.next_validators_hash);
@@ -108,7 +118,10 @@ pub struct Transaction {
     // Optional fields
     pub chain_id: Option<u64>, // For replay protection
     pub to: Option<Address>,   // None for contract creation
-    pub value: u64,            // Amount to transfer
+    /// Amount to transfer, in wei (18 decimals). A u64 capped a transfer at
+    /// ~18.4 tokens. Serialized as a decimal string (see `amount`).
+    #[serde(with = "crate::amount")]
+    pub value: u128,
 }
 
 /// Gas every transaction pays before it does anything: a base cost plus its
@@ -249,7 +262,7 @@ impl Transaction {
             max_priority_fee_per_gas: 100_000_000, // 0.1 Gwei
             chain_id: Some(chain_id),
             to: Some(to),
-            value,
+            value: value.into(),
         }
     }
 
@@ -366,6 +379,17 @@ pub struct GenesisBridge {
     pub relayers: Vec<String>,
     /// Distinct relayer attestations a mint needs.
     pub threshold: u32,
+    /// Ethereum chain id and `Bridge.sol` address the relayers attest for.
+    /// Mints are refused until both are set (here or by governance).
+    #[serde(default)]
+    pub eth_chain_id: u64,
+    #[serde(default)]
+    pub eth_bridge: String,
+    /// Most wei minted per `limit_window_blocks` blocks (0: no limit).
+    #[serde(default, with = "crate::amount")]
+    pub mint_limit: u128,
+    #[serde(default)]
+    pub limit_window_blocks: u64,
 }
 
 impl GenesisConfig {

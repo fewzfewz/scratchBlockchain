@@ -70,9 +70,30 @@ Receipts are keyed only by the transaction hash. `validate_block` does not rejec
 - Gossipsub runs without peer scoring. The libp2p identity is regenerated on every start, so bootstrap `/p2p/<id>` addresses break and bans don't persist. Kademlia uses defaults. There are no per-IP or subnet caps.
 - **Fix:** give the gossip validator a snapshot of the validator set and `Reject` non-validator votes and proposals from non-proposers. Enable `peer_score_params` with topic scores. Persist the node key. Add per-IP and subnet connection limits. Document a sentry-node topology for validators.
 
+**H3 status (written, not compiled):**
+- Done:
+  - The libp2p key is persisted at `<data_dir>/node_key` (0600). A corrupt file is a startup error.
+  - Gossipsub peer scoring is on: each invalid message costs -50·n², positive credit is capped at 50, and more than 4 peers behind one IP are penalized. The node's reputation is fed in as the application score.
+  - Gossip, publish and graylist thresholds are -20, -60 and -90.
+  - Inbound connections are capped at 4 per IP and 16 per /24 (or /48). Loopback is exempt.
+  - Banned peers are disconnected and refused on connect.
+  - Kademlia uses its own protocol, `/nebula/kad/1.0.0`, not the public IPFS DHT.
+  - Votes signed by keys outside the validator set were already rejected (Phase A).
+- Still open:
+  - rejecting proposals from non-proposers at the gossip layer;
+  - rate-limiting consensus messages per validator key, not per relay;
+  - sentry-node documentation.
+
 ### H4 — Block sync is served on the consensus event loop · `node/src/main.rs:1553`
 `handle_block_request` reads and JSON-decodes up to 16 MB of blocks synchronously inside the same `select!` loop that drives BFT timeouts. Inbound requests are not rate-limited. `start_height + limit - 1` underflows when `limit = 0`. A peer that spams requests makes the validator miss rounds.
 - **Fix:** serve sync from a separate task using a read-only snapshot. Rate-limit per peer, clamp `limit` to `1..=SYNC_BATCH_SIZE`, and return the stored raw bytes without re-decoding.
+
+**H4 status (written, not compiled):**
+- Done:
+  - Sync is served from a spawned task with a blocking read (Phase A), and `limit` is clamped.
+  - Inbound block requests are rate-limited per peer (5/s, burst 10). Excess requests are dropped and lightly penalized.
+  - At most 4 requests are served at once; the rest get an empty response.
+- Still open: serving stored bytes without re-decoding (needs a wire-format change).
 
 ### H5 — Consensus signatures replay across networks · `common/src/consensus_types.rs:84,118`
 `Vote::signing_bytes` and `Proposal::signing_bytes` include no chain_id or genesis hash. A testnet vote and a mainnet vote at the same (height, round, step) together form valid `DoubleSignEvidence`, so an honest validator who reuses a key gets slashed on mainnet. **Fix:** covered by C1's domain binding.
@@ -98,6 +119,25 @@ Proposer equivocation (several signed proposals in one round) is not turned into
 - On the Nebula side, mints are deduplicated by ETH tx hash only. Two `TokensLocked` events in one ETH transaction mint once, and the second deposit is lost. The relayer set is fixed at genesis with no rotation, and there is no per-period mint cap.
 - The Nebula→ETH unlock uses an admin-token queue held in node memory, not consensus. `req.eth_recipient` overrides the recipient (`rpc/bridge.rs:422`), and `req.eth_rpc_url` makes the node fetch a URL the caller chooses (admin-only SSRF).
 - **Fix:** owner → Gnosis Safe plus a 48h timelock, with a separate pause guardian. Hash `address(this)` and `block.chainid`. Use balance-delta accounting. Dedupe by `(txHash, logIndex)` or `messageId`. Add rate limits and caps on both sides. Allow relayer rotation through governance. Make unlock a consensus-recorded burn whose recipient comes from the signed transaction, with relayer ECDSA attestations, mirroring the mint flow.
+
+**H9 status (written; contract tests pass, Rust not compiled):**
+- `Bridge.sol`:
+  - Relayer, threshold, token, guardian, limit-raise and ownership changes go through a 48h timelock: schedule the exact calldata, then call. The guardian can cancel a scheduled call, pause, and lower limits. Only the owner (meant to be a Safe) can unpause. `Ownable2Step`; renouncing ownership is disabled.
+  - The unlock hash binds `address(this)`, `block.chainid` and a domain tag.
+  - Unlocks are capped per token per 24h, and `totalLocked` underflow stops the contract paying out more than it holds.
+  - Each relayer confirms independently on chain with `confirmUnlock`, which counts only current relayers. `unlockTokens` with signatures still works.
+  - ERC-20 locks need an allowlisted token and are credited by balance delta. Plain ETH transfers to the contract are refused, and the threshold must be a majority.
+- Nebula:
+  - Mints are deduplicated by `(bridge, messageId)`, so several locks in one Ethereum transaction each mint once.
+  - Attestations (`NEBULA_BRIDGE_MINT_V2`) bind the Ethereum chain id, the contract address and the messageId. Mints are refused until genesis or governance sets `eth_bridge`.
+  - Mints are capped per window of blocks (`mint_limit`).
+  - The relayer set is replaceable by a passed `parameter_change` proposal with key `bridge_config`.
+- Nebula→ETH:
+  - The in-memory admin queue, `/bridge/unlock`, `/bridge/pending_unlocks` and `/bridge/unlock/ack` are removed, along with `eth_recipient` and `eth_rpc_url` overrides.
+  - A `bridge_burn` transaction burns `tx.value`, bounded by the bridged supply, and consensus records `(id, sender, eth_recipient, amount)`. The ETH relayer daemon confirms these records from `GET /bridge/burns`.
+- Still open:
+  - an external audit of `Bridge.sol`;
+  - relayer liveness and lock/mint parity monitoring.
 
 ### H10 — Transfer `value` is `u64` · `common/src/types.rs:111`
 With 18 decimals, the maximum transfer is about 18.44 tokens per transaction, while balances are `u128` and the block reward alone is 10 tokens. Changing it later changes the transaction hash format (a hard fork), so it has to be fixed **before genesis**. Use `u128`, or U256 to match EVM.
@@ -178,6 +218,12 @@ Phase A covers the cheap, isolated, highest-value fixes. **Status: all six are w
 6. **H4 (written):** `handle_block_request` runs on `spawn_blocking`, and `limit` is clamped to `1..=SYNC_BATCH_SIZE`. Per-peer request rate limiting is still open.
 
 **C3 + H11 (written, compiled; updated tests not yet re-run):** every included tx pays intrinsic gas (21,000 + 16/4 per payload byte) at `min(max_fee, base_fee + tip)` and always consumes its nonce, even on failure. The base fee is burned (10% to the treasury), and the tip goes to the proposer (revm coinbase for EVM). The "20% of fees" proposer mint and the treasury mint from nothing are removed. `header.gas_used` = sum of gas limits, validated. Integer EIP-1559 base fee. Pool admission checks nonce (≤100 ahead) and `balance ≥ value + gas_limit·max_fee`. Clients compute the gas limit from the payload. **Requires a data wipe and funded bridge relayer accounts.**
+
+**H10 + C4 (written, not compiled):** `Transaction.value` is a `u128` (was `u64`, capping a transfer at ~18.4 tokens), serialized as a decimal string (accepts numbers too); tx hash domain `NEBULA_TX_V2` hashes it as 16 LE bytes; all signers updated (SDK, frontend, Python SDK, test scripts). MEV encryption uses the wire codec instead of bincode. Header gains `timestamp` (`NEBULA_HEADER_V2`): proposer sets wall-clock seconds, never below the parent's, at most 15 s ahead of a validator's clock. The EVM gets number, timestamp, base fee, gas limit, coinbase (proposer) and prevrandao (parent hash: not random), and its spec is pinned to `CANCUN`.
+
+**Decisions:** **WASM removed** (H2 closed): executor, `wasmtime`, registry, `/deploy_wasm`, `/call_wasm`, `/wasm/contracts`, frontend page; the pool rejects `WASM:` payloads. **Consensus: keep the custom BFT engine and fix H7** (`valid_round`/POL rules, proposal-equivocation evidence, multi-node tests) rather than migrate to CometBFT.
+
+**H7 (written, not compiled):** proposals carry `valid_round` (signed, `NEBULA_PROPOSAL_V3`). The engine follows Algorithm 1: the proposer re-proposes its valid block with its POL round (lines 14-19); a fresh proposal is prevoted unless locked elsewhere (22); a re-proposal waits for +2/3 prevotes in `valid_round` and is prevoted unless locked after it (28); a polka locks and precommits in the prevote step and always updates the valid block (36); a nil polka precommits nil (44); +2/3 precommits in any round of the height decide (49); past-round votes and proposals are kept. Without the polka'd block it precommits nil. At most 2 proposals per round are kept (no more 512-entry `clear()`), and a second one yields `ProposalEquivocationEvidence` (signed headers only), slashed on chain via the `proposal_evidence` staking action. Timeouts are still scheduled on entering a step (not after +2/3 of any vote, as in the paper): a liveness-only difference. Still open: model checking against the Quint/TLA+ spec.
 
 Phase B changes the protocol format: `u128` value, header timestamp, the fee/gas model, the EVM block env. It needs design sign-off.
 

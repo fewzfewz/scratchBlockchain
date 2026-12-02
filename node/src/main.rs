@@ -185,6 +185,33 @@ struct BftPersistedState {
 
 /// Blocks `start_height..` (at most `limit`, clamped to `1..=SYNC_BATCH_SIZE`)
 /// for a sync response, kept under the sync codec's message limit.
+/// Sync requests served at once. Each holds a blocking-pool thread while it
+/// reads and decodes up to a batch of blocks; past this, requests get an
+/// empty response and the peer retries (or asks someone else).
+const MAX_CONCURRENT_SYNC_SERVES: usize = 4;
+static SYNC_SERVES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// A slot among `MAX_CONCURRENT_SYNC_SERVES`, released on drop.
+struct SyncServeSlot;
+
+impl SyncServeSlot {
+    fn acquire() -> Option<Self> {
+        use std::sync::atomic::Ordering;
+        SYNC_SERVES
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < MAX_CONCURRENT_SYNC_SERVES).then_some(n + 1)
+            })
+            .ok()
+            .map(|_| SyncServeSlot)
+    }
+}
+
+impl Drop for SyncServeSlot {
+    fn drop(&mut self) {
+        SYNC_SERVES.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
 fn read_blocks_for_sync(
     chain_store: &ChainStore,
     start_height: u64,
@@ -434,7 +461,16 @@ impl Node {
                 let config = node::bridge_mint::BridgeConfig {
                     relayers: bridge.relayers.clone(),
                     threshold: bridge.threshold,
+                    eth_chain_id: bridge.eth_chain_id,
+                    eth_bridge: bridge.eth_bridge.clone(),
+                    mint_limit: bridge.mint_limit,
+                    limit_window_blocks: bridge.limit_window_blocks,
                 };
+                if let Err(e) = config.validate() {
+                    // Seeded anyway (governance can fix it); mints are
+                    // refused until the contract binding is set.
+                    warn!("🌉 Bridge config incomplete: {}", e);
+                }
                 state_trie.lock().await.insert(
                     node::bridge_mint::BRIDGE_CONFIG_KEY,
                     &serde_json::to_vec(&config)?,
@@ -588,10 +624,11 @@ impl Node {
         // 9. Initialize Block Executor
         // ================================================================
         let evm_store = Arc::new(ChainStoreEvmStore::new(chain_store.clone()));
-        let block_executor = BlockExecutor::new(
+        let mut block_executor = BlockExecutor::new(
             EvmExecutor::with_store(evm_store.clone(), chain_id),
             chain_store.clone(),
         );
+        block_executor.set_block_gas_limit(config.security.max_gas_per_block);
         let block_executor = Arc::new(Mutex::new(block_executor));
 
         // ================================================================
@@ -603,10 +640,11 @@ impl Node {
             target_gas_utilization: 0.5,
         };
 
-        let producer_executor = BlockExecutor::new(
+        let mut producer_executor = BlockExecutor::new(
             EvmExecutor::with_store(evm_store, chain_id),
             chain_store.clone(),
         );
+        producer_executor.set_block_gas_limit(config.security.max_gas_per_block);
         let block_producer = Arc::new(Mutex::new(BlockProducer::new(
             tx_pool.clone(),
             bft_engine.clone(),
@@ -1013,10 +1051,40 @@ impl Node {
                         .reported_equivocators
                         .insert(evidence.first.voter.clone())
                     {
-                        if let Err(e) = self.submit_evidence(&evidence).await {
+                        let action = serde_json::json!({
+                            "action": "evidence",
+                            "evidence": evidence,
+                        });
+                        if let Err(e) = self
+                            .submit_evidence(action, &evidence.first.voter, evidence.first.height)
+                            .await
+                        {
                             warn!("Could not submit double-sign evidence: {}", e);
                             self.reported_equivocators.remove(&evidence.first.voter);
                         }
+                    }
+                }
+            }
+
+            BftEvent::ProposalEquivocation(evidence) => {
+                // Two signed proposals for one round: slashable like a
+                // double vote. Report each proposer once.
+                if evidence.is_valid()
+                    && self
+                        .reported_equivocators
+                        .insert(evidence.first.proposer.clone())
+                {
+                    let action = serde_json::json!({
+                        "action": "proposal_evidence",
+                        "evidence": evidence,
+                    });
+                    if let Err(e) = self
+                        .submit_evidence(action, &evidence.first.proposer, evidence.first.height)
+                        .await
+                    {
+                        warn!("Could not submit proposal evidence: {}", e);
+                        self.reported_equivocators
+                            .remove(&evidence.first.proposer);
                     }
                 }
             }
@@ -1643,8 +1711,17 @@ impl Node {
     ) -> Result<(), Box<dyn std::error::Error>> {
         let chain_store = self.chain_store.clone();
         let network_cmd_sender = self.network_cmd_sender.clone();
+        let Some(slot) = SyncServeSlot::acquire() else {
+            debug!("Sync: busy, sending {} an empty response", peer);
+            let _ = network_cmd_sender.try_send(NetworkCommand::SendBlockResponse {
+                channel,
+                blocks: Vec::new(),
+            });
+            return Ok(());
+        };
         tokio::spawn(async move {
             let read = tokio::task::spawn_blocking(move || {
+                let _slot = slot;
                 read_blocks_for_sync(&chain_store, start_height, limit)
             })
             .await;
@@ -1932,7 +2009,9 @@ impl Node {
     /// alone changes nothing).
     async fn submit_evidence(
         &self,
-        evidence: &common::consensus_types::DoubleSignEvidence,
+        action: serde_json::Value,
+        offender: &[u8],
+        height: u64,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let address = common::crypto::derive_address_from_public_key(
             &self.evidence_key.verifying_key().to_bytes(),
@@ -1944,10 +2023,7 @@ impl Node {
             .iter()
             .filter(|t| t.sender == address && t.nonce >= onchain)
             .count() as u64;
-        let payload = serde_json::to_vec(&serde_json::json!({
-            "action": "evidence",
-            "evidence": evidence,
-        }))?;
+        let payload = serde_json::to_vec(&action)?;
         let mut tx = common::types::Transaction {
             sender: address,
             nonce: onchain + pending,
@@ -1968,9 +2044,9 @@ impl Node {
             .send(NetworkCommand::BroadcastTransaction(tx))
             .await?;
         warn!(
-            "⚔️ Submitted double-sign evidence against {} at height {}",
-            hex::encode(&evidence.first.voter[..8]),
-            evidence.first.height
+            "⚔️ Submitted equivocation evidence against {} at height {}",
+            hex::encode(&offender[..offender.len().min(8)]),
+            height
         );
         Ok(())
     }
