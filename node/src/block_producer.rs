@@ -330,7 +330,8 @@ impl BlockExecutor {
             // governance_store::apply_extrinsics (they need the trie).
             let is_governance = ChainGovernance::is_governance_payload(body)
                 || crate::governance_store::is_staking_payload(body)
-                || crate::bridge_mint::is_bridge_mint_payload(body);
+                || crate::bridge_mint::is_bridge_mint_payload(body)
+                || crate::bridge_mint::is_bridge_burn_payload(body);
             let is_native = is_governance || Self::is_native_transfer(tx);
 
             if is_native {
@@ -398,6 +399,14 @@ impl BlockExecutor {
                             continue;
                         }
                     }
+                }
+
+                if crate::bridge_mint::is_bridge_burn_payload(body) && tx.value > charge.balance {
+                    receipts.push(Self::failed_receipt_with_gas(
+                        format!("Insufficient balance to burn {}", tx.value),
+                        gas,
+                    ));
+                    continue;
                 }
 
                 // Governance / staking / bridge: applied afterwards by

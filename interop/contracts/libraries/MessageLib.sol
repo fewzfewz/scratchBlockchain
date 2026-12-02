@@ -8,13 +8,25 @@ import "../interfaces/IBridge.sol";
  * @notice Library for bridge message encoding and signature verification
  */
 library MessageLib {
+    /// Domain tag of unlock messages (version 2: bound to contract and chain).
+    bytes32 internal constant UNLOCK_DOMAIN = keccak256("NEBULA_BRIDGE_UNLOCK_V2");
+
     /**
-     * @notice Hash a bridge message
+     * @notice Hash a bridge message for one bridge deployment
      * @param message The bridge message
-     * @return Hash of the message
+     * @param bridge The bridge contract that will process it
+     * @param chainId The chain that contract lives on (block.chainid)
+     * @return Hash relayers sign (with the EIP-191 prefix)
      */
-    function hash(IBridge.BridgeMessage calldata message) internal pure returns (bytes32) {
-        return keccak256(abi.encodePacked(
+    function hash(
+        IBridge.BridgeMessage calldata message,
+        address bridge,
+        uint256 chainId
+    ) internal pure returns (bytes32) {
+        return keccak256(abi.encode(
+            UNLOCK_DOMAIN,
+            chainId,
+            bridge,
             message.id,
             message.sourceChain,
             message.destChain,

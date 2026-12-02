@@ -379,6 +379,17 @@ pub struct GenesisBridge {
     pub relayers: Vec<String>,
     /// Distinct relayer attestations a mint needs.
     pub threshold: u32,
+    /// Ethereum chain id and `Bridge.sol` address the relayers attest for.
+    /// Mints are refused until both are set (here or by governance).
+    #[serde(default)]
+    pub eth_chain_id: u64,
+    #[serde(default)]
+    pub eth_bridge: String,
+    /// Most wei minted per `limit_window_blocks` blocks (0: no limit).
+    #[serde(default, with = "crate::amount")]
+    pub mint_limit: u128,
+    #[serde(default)]
+    pub limit_window_blocks: u64,
 }
 
 impl GenesisConfig {

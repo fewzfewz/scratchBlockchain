@@ -1,4 +1,3 @@
-const crypto = require('crypto');
 const { API_URL, fetchJson } = require('./helpers');
 const { generateWallet } = require('./gov-tx');
 const { signTx, txHash } = require('./tx-sign');
@@ -10,23 +9,18 @@ const fromHex = (hex) => {
   return b;
 };
 
-function bridgeVault() {
-  const hash = crypto.createHash('sha256').update('nebula-bridge-vault-v1').digest();
-  return '0x' + hash.slice(0, 20).toString('hex');
+/** `bridge_burn` payload: burn tx.value, unlock to `ethRecipient` on Ethereum. */
+function encodeBurnPayload(ethRecipient) {
+  return Array.from(Buffer.from(JSON.stringify({ action: 'bridge_burn', eth_recipient: ethRecipient })));
 }
 
-function encodeBridgePayload(destChain, recipient) {
-  return Array.from(Buffer.from(`BRIDGE:${destChain}:${recipient}`));
-}
-
-async function submitLockTx(wallet, ethRecipient, amountWei) {
-  const vault = bridgeVault();
+async function submitBurnTx(wallet, ethRecipient, amountWei) {
   const bal = await fetchJson(`${API_URL}/balance/${wallet.address}`);
   const nonce = bal.nonce || 0;
-  const payload = encodeBridgePayload('ethereum', ethRecipient);
+  const payload = encodeBurnPayload(ethRecipient);
   const tx = {
     sender: Array.from(fromHex(wallet.address.replace('0x', ''))),
-    to: Array.from(fromHex(vault.replace('0x', ''))),
+    to: null,
     nonce,
     value: BigInt(amountWei).toString(),
     gas_limit: 120000,
@@ -53,4 +47,4 @@ async function submitLockTx(wallet, ethRecipient, amountWei) {
   return data.hash || txHash(tx).toString('hex');
 }
 
-module.exports = { bridgeVault, submitLockTx, generateWallet };
+module.exports = { submitBurnTx, generateWallet };

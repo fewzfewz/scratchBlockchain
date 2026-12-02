@@ -264,6 +264,10 @@
             "ed6db302da3394d6b7271c5dfd30d6181549942cec46c0831dd188317698a62f",
             "f343c5c481ae138acb20d2d897bef3529a065b6ec87a5cf0c8a29b93ea964789"
         ],
-        "threshold": 2
+        "threshold": 2,
+        "eth_chain_id": 11155111,
+        "eth_bridge": "",
+        "mint_limit": "100000000000000000000",
+        "limit_window_blocks": 28800
     }
 }

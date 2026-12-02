@@ -1,24 +1,32 @@
 #!/usr/bin/env node
 /**
- * Poll Nebula for pending bridge unlocks and submit Bridge.unlockTokens on Ethereum.
+ * Nebula → Ethereum relayer: reads the unlock requests Nebula consensus
+ * recorded for `bridge_burn` transactions (GET /bridge/burns) and confirms
+ * each on Bridge.sol with this relayer's key (`confirmUnlock`). The
+ * confirmation that reaches the contract's threshold pays out, so relayers
+ * run independently and never exchange signatures.
+ *
+ * Point each relayer at a Nebula node it trusts (ideally its own): the
+ * burns it confirms are only as good as that node's view of the chain.
  *
  * Env:
- *   NEBULA_RPC_URL   — default http://localhost:8545
- *   ETH_RPC_URL      — Hardhat / Sepolia JSON-RPC
- *   ETH_BRIDGE_ADDRESS — deployed Bridge.sol
- *   RELAYER_PRIVATE_KEYS — comma-separated hex keys (need >= requiredSignatures)
- *   BRIDGE_DEPLOY_OUT — optional path to bridge-deployment.json
+ *   NEBULA_RPC_URL      — default http://localhost:8545
+ *   ETH_RPC_URL         — Ethereum JSON-RPC
+ *   ETH_BRIDGE_ADDRESS  — deployed Bridge.sol
+ *   RELAYER_PRIVATE_KEY — this relayer's Ethereum key (RELAYER_PRIVATE_KEYS,
+ *                         comma-separated, runs several relayers: dev only)
+ *   RELAYER_STATE_FILE  — where the next burn id is saved
+ *   BRIDGE_DEPLOY_OUT   — optional path to bridge-deployment.json
  */
 const fs = require('fs');
 const path = require('path');
 const { ethers } = require('ethers');
-const {
-  buildMessageFromPending,
-  signBridgeMessage,
-} = require('./lib/bridge-message');
+const { buildMessageFromBurn, hashBridgeMessage } = require('./lib/bridge-message');
 
 const NEBULA_RPC = process.env.NEBULA_RPC_URL || 'http://localhost:8545';
 const POLL_MS = Number(process.env.RELAYER_POLL_MS || 5000);
+const STATE_FILE =
+  process.env.RELAYER_STATE_FILE || path.join(__dirname, '../.eth-relayer-state.json');
 
 function loadConfig() {
   const deployPath =
@@ -28,6 +36,20 @@ function loadConfig() {
     return JSON.parse(fs.readFileSync(deployPath, 'utf8'));
   }
   return {};
+}
+
+function loadState() {
+  try {
+    return JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'));
+  } catch {
+    return { nextBurnId: 1 };
+  }
+}
+
+function saveState(state) {
+  const tmp = `${STATE_FILE}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(state));
+  fs.renameSync(tmp, STATE_FILE);
 }
 
 async function fetchJson(url, opts) {
@@ -40,57 +62,36 @@ async function fetchJson(url, opts) {
   }
 }
 
-async function processPending(cfg, ethProvider, bridge, relayerWallets) {
-  const data = await fetchJson(`${NEBULA_RPC}/bridge/pending_unlocks`);
-  const pending = data.pending || [];
-  if (pending.length === 0) return;
-
-  for (const entry of pending) {
-    try {
-      const msg = buildMessageFromPending(entry);
-      const sigs = [];
-      for (const w of relayerWallets.slice(0, cfg.requiredSignatures || 2)) {
-        sigs.push(await signBridgeMessage(msg, w));
-      }
-
-      const tx = await bridge.unlockTokens(
-        {
-          id: msg.id,
-          sourceChain: msg.sourceChain,
-          destChain: msg.destChain,
-          sender: msg.sender,
-          recipient: msg.recipient,
-          token: msg.token,
-          amount: msg.amount,
-          nonce: msg.nonce,
-        },
-        sigs,
-      );
-      const receipt = await tx.wait();
-      console.log(
-        `[relayer] unlock ${entry.nebula_tx_hash.slice(0, 12)}… → ETH tx ${receipt.hash}`,
-      );
-
-      await fetchJson(`${NEBULA_RPC}/bridge/unlock/ack`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          // Required when the node runs with NODE_API_ADMIN_TOKEN.
-          ...(process.env.NEBULA_ADMIN_TOKEN
-            ? { Authorization: `Bearer ${process.env.NEBULA_ADMIN_TOKEN}` }
-            : {}),
-        },
-        body: JSON.stringify({
-          nebula_tx_hash: entry.nebula_tx_hash.startsWith('0x')
-            ? entry.nebula_tx_hash
-            : `0x${entry.nebula_tx_hash}`,
-          eth_tx_hash: receipt.hash,
-        }),
-      });
-    } catch (e) {
-      console.error(`[relayer] failed ${entry.nebula_tx_hash}:`, e.message || e);
+/** Confirm every recorded burn from state.nextBurnId on. */
+async function processBurns(ctx, state) {
+  const data = await fetchJson(`${NEBULA_RPC}/bridge/burns?from=${state.nextBurnId}&limit=100`);
+  for (const burn of data.burns || []) {
+    const msg = buildMessageFromBurn(burn, ctx.nebulaChainId, ctx.ethChainId);
+    if (await ctx.bridge.isProcessed(msg.id)) {
+      state.nextBurnId = burn.id + 1;
+      continue;
     }
+    const hash = hashBridgeMessage(msg, ctx.bridgeAddr, ctx.ethChainId);
+    let pending = false;
+    for (const wallet of ctx.wallets) {
+      if (await ctx.bridge.confirmedBy(hash, wallet.address)) continue;
+      try {
+        const tx = await ctx.bridge.connect(wallet).confirmUnlock(msg);
+        const receipt = await tx.wait();
+        console.log(
+          `[relayer] ${wallet.address.slice(0, 10)} confirmed burn #${burn.id} ` +
+            `(${burn.amount} wei → ${burn.eth_recipient}) in ${receipt.hash}`,
+        );
+      } catch (e) {
+        // Paused, rate-limited or not yet funded: retry on the next poll.
+        console.error(`[relayer] burn #${burn.id}:`, e.shortMessage || e.message || e);
+        pending = true;
+      }
+    }
+    if (pending) break;
+    state.nextBurnId = burn.id + 1;
   }
+  saveState(state);
 }
 
 async function main() {
@@ -102,30 +103,44 @@ async function main() {
     process.exit(1);
   }
 
-  const keys = (process.env.RELAYER_PRIVATE_KEYS || '')
+  const keys = (process.env.RELAYER_PRIVATE_KEY || process.env.RELAYER_PRIVATE_KEYS || '')
     .split(',')
     .map((k) => k.trim())
     .filter(Boolean);
   if (keys.length === 0) {
-    console.error('Set RELAYER_PRIVATE_KEYS (comma-separated)');
+    console.error('Set RELAYER_PRIVATE_KEY');
     process.exit(1);
   }
 
   const ethProvider = new ethers.JsonRpcProvider(ethRpc);
-  const relayerWallets = keys.map((k) => new ethers.Wallet(k, ethProvider));
+  const wallets = keys.map((k) => new ethers.Wallet(k, ethProvider));
   const artifact = JSON.parse(
     fs.readFileSync(
       path.join(__dirname, '../artifacts/contracts/Bridge.sol/Bridge.json'),
       'utf8',
     ),
   );
-  const bridge = new ethers.Contract(bridgeAddr, artifact.abi, relayerWallets[0]);
+  const bridge = new ethers.Contract(bridgeAddr, artifact.abi, wallets[0]);
+  const ethChainId = Number((await ethProvider.getNetwork()).chainId);
+  const status = await fetchJson(`${NEBULA_RPC}/status`);
+  const nebulaChainId = Number(status.chain_id);
+  if (Number(await bridge.destChainId()) !== nebulaChainId) {
+    console.error(
+      `Bridge.sol expects Nebula chain ${await bridge.destChainId()}, node reports ${nebulaChainId}`,
+    );
+    process.exit(1);
+  }
+  const ctx = { bridge, bridgeAddr, ethChainId, nebulaChainId, wallets };
+  const state = loadState();
 
-  console.log(`[relayer] Nebula ${NEBULA_RPC} → ETH ${bridgeAddr} (${keys.length} keys)`);
+  console.log(
+    `[relayer] Nebula ${NEBULA_RPC} (chain ${nebulaChainId}) → ETH ${bridgeAddr} ` +
+      `(chain ${ethChainId}), ${wallets.length} key(s), from burn #${state.nextBurnId}`,
+  );
 
   for (;;) {
     try {
-      await processPending(cfg, ethProvider, bridge, relayerWallets);
+      await processBurns(ctx, state);
     } catch (e) {
       console.error('[relayer] poll error:', e.message || e);
     }

@@ -157,11 +157,24 @@ pub async fn apply_extrinsics(
     for tx in extrinsics {
         let body = tx.payload.as_slice();
         if crate::bridge_mint::is_bridge_mint_payload(body) {
-            match crate::bridge_mint::apply(trie, chain_store, tx).await {
+            match crate::bridge_mint::apply(trie, chain_store, tx, current_block).await {
                 Ok(amount) => info!("🌉 Bridge mint of {} at block {}", amount, current_block),
                 Err(e) => {
                     warn!("Bridge mint rejected at block {}: {}", current_block, e);
                     refused.push((tx.hash(), e.to_string()));
+                }
+            }
+            continue;
+        }
+        if crate::bridge_mint::is_bridge_burn_payload(body) {
+            match crate::bridge_mint::apply_burn(chain_store, tx, current_block) {
+                Ok(rec) => info!(
+                    "🌉 Bridge burn #{} of {} to {} at block {}",
+                    rec.id, rec.amount, rec.eth_recipient, current_block
+                ),
+                Err(e) => {
+                    warn!("Bridge burn rejected at block {}: {}", current_block, e);
+                    refused.push((tx.hash(), e));
                 }
             }
             continue;
@@ -401,6 +414,20 @@ async fn on_proposal_executed(
     let Some(proposal) = state.get_proposal(proposal_id) else {
         return Ok(());
     };
+    if let ProposalType::ParameterChange { key, value } = &proposal.proposal_type {
+        if key == "bridge_config" {
+            // Relayer rotation, threshold, contract binding and mint limits.
+            let config: crate::bridge_mint::BridgeConfig = serde_json::from_str(value)?;
+            crate::bridge_mint::store_config(trie, &config).await?;
+            info!(
+                "🌉 Proposal {} set the bridge to {}-of-{} relayers",
+                proposal_id,
+                config.threshold,
+                config.relayers.len()
+            );
+        }
+        return Ok(());
+    }
     let ProposalType::SoftwareUpgrade { version, hash } = &proposal.proposal_type else {
         return Ok(());
     };

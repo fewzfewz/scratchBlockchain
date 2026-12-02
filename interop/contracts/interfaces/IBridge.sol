@@ -42,4 +42,11 @@ interface IBridge {
         BridgeMessage calldata message,
         bytes[] calldata signatures
     ) external;
+
+    /**
+     * @notice A relayer's on-chain confirmation of an unlock; the confirmation
+     *         that reaches the threshold executes it
+     * @param message Bridge message
+     */
+    function confirmUnlock(BridgeMessage calldata message) external;
 }

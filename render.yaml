@@ -162,7 +162,10 @@ services:
       - key: RELAYER_KEY
         sync: false
 
-  # Nebula -> ETH unlock relayer (submits Bridge.unlockTokens on Sepolia/Ethereum)
+  # Nebula -> ETH unlock relayer: confirms the burns recorded in Nebula
+  # consensus (GET /bridge/burns) on Bridge.sol with its own key
+  # (confirmUnlock). Run one per relayer operator, each with its own
+  # RELAYER_PRIVATE_KEY; the contract pays out at its threshold.
   - type: worker
     name: nebula-eth-unlock-relayer
     runtime: docker
@@ -177,5 +180,5 @@ services:
         sync: false
       - key: ETH_BRIDGE_ADDRESS
         sync: false
-      - key: RELAYER_PRIVATE_KEYS
+      - key: RELAYER_PRIVATE_KEY
         sync: false

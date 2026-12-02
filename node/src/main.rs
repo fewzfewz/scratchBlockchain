@@ -434,7 +434,16 @@ impl Node {
                 let config = node::bridge_mint::BridgeConfig {
                     relayers: bridge.relayers.clone(),
                     threshold: bridge.threshold,
+                    eth_chain_id: bridge.eth_chain_id,
+                    eth_bridge: bridge.eth_bridge.clone(),
+                    mint_limit: bridge.mint_limit,
+                    limit_window_blocks: bridge.limit_window_blocks,
                 };
+                if let Err(e) = config.validate() {
+                    // Seeded anyway (governance can fix it); mints are
+                    // refused until the contract binding is set.
+                    warn!("🌉 Bridge config incomplete: {}", e);
+                }
                 state_trie.lock().await.insert(
                     node::bridge_mint::BRIDGE_CONFIG_KEY,
                     &serde_json::to_vec(&config)?,

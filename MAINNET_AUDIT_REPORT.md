@@ -99,6 +99,25 @@ Proposer equivocation (several signed proposals in one round) is not turned into
 - The Nebula→ETH unlock uses an admin-token queue held in node memory, not consensus. `req.eth_recipient` overrides the recipient (`rpc/bridge.rs:422`), and `req.eth_rpc_url` makes the node fetch a URL the caller chooses (admin-only SSRF).
 - **Fix:** owner → Gnosis Safe plus a 48h timelock, with a separate pause guardian. Hash `address(this)` and `block.chainid`. Use balance-delta accounting. Dedupe by `(txHash, logIndex)` or `messageId`. Add rate limits and caps on both sides. Allow relayer rotation through governance. Make unlock a consensus-recorded burn whose recipient comes from the signed transaction, with relayer ECDSA attestations, mirroring the mint flow.
 
+**H9 status (written; contract tests pass, Rust not compiled):**
+- `Bridge.sol`:
+  - Relayer, threshold, token, guardian, limit-raise and ownership changes go through a 48h timelock: schedule the exact calldata, then call. The guardian can cancel a scheduled call, pause, and lower limits. Only the owner (meant to be a Safe) can unpause. `Ownable2Step`; renouncing ownership is disabled.
+  - The unlock hash binds `address(this)`, `block.chainid` and a domain tag.
+  - Unlocks are capped per token per 24h, and `totalLocked` underflow stops the contract paying out more than it holds.
+  - Each relayer confirms independently on chain with `confirmUnlock`, which counts only current relayers. `unlockTokens` with signatures still works.
+  - ERC-20 locks need an allowlisted token and are credited by balance delta. Plain ETH transfers to the contract are refused, and the threshold must be a majority.
+- Nebula:
+  - Mints are deduplicated by `(bridge, messageId)`, so several locks in one Ethereum transaction each mint once.
+  - Attestations (`NEBULA_BRIDGE_MINT_V2`) bind the Ethereum chain id, the contract address and the messageId. Mints are refused until genesis or governance sets `eth_bridge`.
+  - Mints are capped per window of blocks (`mint_limit`).
+  - The relayer set is replaceable by a passed `parameter_change` proposal with key `bridge_config`.
+- Nebula→ETH:
+  - The in-memory admin queue, `/bridge/unlock`, `/bridge/pending_unlocks` and `/bridge/unlock/ack` are removed, along with `eth_recipient` and `eth_rpc_url` overrides.
+  - A `bridge_burn` transaction burns `tx.value`, bounded by the bridged supply, and consensus records `(id, sender, eth_recipient, amount)`. The ETH relayer daemon confirms these records from `GET /bridge/burns`.
+- Still open:
+  - an external audit of `Bridge.sol`;
+  - relayer liveness and lock/mint parity monitoring.
+
 ### H10 — Transfer `value` is `u64` · `common/src/types.rs:111`
 With 18 decimals, the maximum transfer is about 18.44 tokens per transaction, while balances are `u128` and the block reward alone is 10 tokens. Changing it later changes the transaction hash format (a hard fork), so it has to be fixed **before genesis**. Use `u128`, or U256 to match EVM.
 

@@ -17,7 +17,8 @@ async function main() {
 
   // Deploy parameters
   const network = await hre.ethers.provider.getNetwork();
-  const chainId = Number(process.env.ETH_CHAIN_ID || network.chainId);
+  // The contract binds itself to block.chainid.
+  const chainId = Number(network.chainId);
   const destChainId = Number(process.env.NEBULA_CHAIN_ID || 1);
   const envRelayers = (process.env.BRIDGE_RELAYERS || "")
     .split(",")
@@ -32,11 +33,21 @@ async function main() {
       "Bridge.sol requires at least 2 unique relayer addresses. Set BRIDGE_RELAYERS=0xAddr1,0xAddr2"
     );
   }
-  const requiredSignatures = Number(process.env.BRIDGE_REQUIRED_SIGNATURES || 2);
+  const requiredSignatures = Number(
+    process.env.BRIDGE_REQUIRED_SIGNATURES || Math.floor(relayers.length / 2) + 1
+  );
+  // Pause guardian: a separate key from the owner (the owner should be a
+  // Safe; transfer ownership to it through the timelock after deploying).
+  const guardian = process.env.BRIDGE_GUARDIAN || (signers[4] || deployer).address;
+  // Most wei unlocked per 24h (default 10 ETH).
+  const nativeUnlockLimit = BigInt(
+    process.env.BRIDGE_DAILY_UNLOCK_LIMIT_WEI || hre.ethers.parseEther("10").toString()
+  );
 
   // Deploy Bridge
   const Bridge = await hre.ethers.getContractFactory("Bridge");
-  const bridge = await Bridge.deploy(chainId, destChainId, relayers, requiredSignatures);
+  const constructorArgs = [destChainId, relayers, requiredSignatures, guardian, nativeUnlockLimit];
+  const bridge = await Bridge.deploy(...constructorArgs);
 
   await bridge.waitForDeployment();
 
@@ -63,6 +74,8 @@ async function main() {
     usdt: usdtAddress,
     relayers: relayers,
     requiredSignatures: requiredSignatures,
+    guardian: guardian,
+    nativeUnlockLimit: nativeUnlockLimit.toString(),
     chainId: chainId,
     destChainId: destChainId,
     deployer: deployer.address,
@@ -103,7 +116,7 @@ async function main() {
     console.log("Verifying contracts on Etherscan...");
     await hre.run("verify:verify", {
       address: bridgeAddress,
-      constructorArguments: [chainId, destChainId, relayers, requiredSignatures],
+      constructorArguments: constructorArgs,
     });
   }
 }

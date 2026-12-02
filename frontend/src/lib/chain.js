@@ -51,7 +51,6 @@ export async function hashAddress(label) {
   return '0x' + toHex(hash.slice(0, 20))
 }
 
-export const BRIDGE_VAULT = () => hashAddress('nebula-bridge-vault-v1')
 export const DEFI_POOL = () => hashAddress('nebula-defi-pool-v1')
 
 export const BRIDGE_TOKENS = [
@@ -372,8 +371,12 @@ export function encodeTransferFrom(from, to, tokenId) {
   return SELECTORS.transferFrom + padAddr(from) + padAddr(to) + BigInt(tokenId).toString(16).padStart(64, '0')
 }
 
-export function encodeBridgePayload(destChain, recipient) {
-  const text = `BRIDGE:${destChain}:${recipient}`
+/**
+ * `bridge_burn` payload: burns the transaction's value on Nebula and records
+ * an unlock to `ethRecipient` that the relayers confirm on Bridge.sol.
+ */
+export function encodeBridgeBurnPayload(ethRecipient) {
+  const text = JSON.stringify({ action: 'bridge_burn', eth_recipient: ethRecipient })
   return Array.from(new TextEncoder().encode(text))
 }
 

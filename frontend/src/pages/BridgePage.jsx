@@ -5,13 +5,14 @@ import {
 } from 'lucide-react'
 import PageShell from '../components/PageShell.jsx'
 import {
-  BRIDGE_VAULT, encodeBridgePayload, fetchBalance, fetchTxHistory, signAndSubmit,
+  encodeBridgeBurnPayload, signAndSubmit,
   loadWalletKeyPair, nblToWei, shorten, walletAddress, weiToNbl,
 } from '../lib/chain.js'
 import {
   connectMetaMask, connectLocalDevAccount, isLocalEthRpc, lockEthOnBridge, waitEthReceipt,
   createEthPublicClient, fetchBridgeStatus, requestNebulaMint, getEthRpcUrl, setEthRpcUrl,
   getBridgeAddress, setBridgeAddress, fetchEthBlockNumber, loadBridgeConfig, fetchLockAttestations,
+  fetchBridgeBurns,
 } from '../lib/ethereum.js'
 
 const input =
@@ -149,13 +150,15 @@ export default function BridgePage() {
 
   const refresh = useCallback(async () => {
     try {
-      const vault = await BRIDGE_VAULT()
-      const [status, vb] = await Promise.all([fetchBridgeStatus().catch(() => null), fetchBalance(vault)])
+      const status = await fetchBridgeStatus().catch(() => null)
       setBridgeStatus(status)
-      setVaultBal(weiToNbl(vb.balance))
+      setVaultBal(status?.total_minted != null ? weiToNbl(status.total_minted) : null)
       if (nebulaAddr) {
-        const hist = await fetchTxHistory(nebulaAddr, 30)
-        setLocks((hist.transactions || []).filter((t) => t.to?.toLowerCase() === vault.toLowerCase()))
+        const { burns = [] } = await fetchBridgeBurns(Math.max(1, (status?.burns || 0) - 499))
+        setLocks(burns
+          .filter((b) => b.sender.toLowerCase() === nebulaAddr.toLowerCase())
+          .reverse()
+          .map((b) => ({ hash: b.nebula_tx_hash, value: b.amount, id: b.id })))
       }
       setEthBlock((await fetchEthBlockNumber(ethRpc).catch(() => null))?.toString() ?? null)
     } catch { /* offline */ }
@@ -216,12 +219,11 @@ export default function BridgePage() {
     if (!/^0x[a-fA-F0-9]{40}$/.test(dest)) return err('Enter the Ethereum address that should receive ETH')
     setBusy(true)
     try {
-      const vault = await BRIDGE_VAULT()
       const { hash } = await signAndSubmit({
-        from: nebulaAddr, to: vault, valueWei: nblToWei(amount),
-        payload: encodeBridgePayload('ethereum', dest), gasLimit: 120000,
+        from: nebulaAddr, to: null, valueWei: nblToWei(amount),
+        payload: encodeBridgeBurnPayload(dest), gasLimit: 120000,
       })
-      ok(`Nebula lock tx: ${shorten(hash, 10, 8)} — the unlock relayer releases ETH on Ethereum`)
+      ok(`Nebula burn tx: ${shorten(hash, 10, 8)} — once finalized, the relayers release ETH on Ethereum`)
       refresh()
     } catch (e) { err(e.message) } finally { setBusy(false) }
   }
@@ -257,7 +259,7 @@ export default function BridgePage() {
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 mb-8">
           {[
             ['Relayer set', relayerSet],
-            ['Locked in vault', vaultBal != null ? `${vaultBal} NBL` : '—'],
+            ['Bridged supply', vaultBal != null ? `${vaultBal} NBL` : '—'],
             ['Ethereum block', ethBlock ?? '—'],
             ['ETH node', bridgeStatus?.eth_rpc_configured ? 'Connected' : '—'],
           ].map(([k, v]) => (
@@ -326,11 +328,11 @@ export default function BridgePage() {
                 </button>
                 {locks.length > 0 && (
                   <div className="rounded-2xl glass-strong p-5">
-                    <h3 className="font-semibold text-slate-900 dark:text-white mb-3">Your locks</h3>
+                    <h3 className="font-semibold text-slate-900 dark:text-white mb-3">Your unlock requests</h3>
                     <ul className="space-y-2">
                       {locks.map((t) => (
                         <li key={t.hash} className="flex items-center justify-between text-sm">
-                          <span className="font-mono text-slate-500">{shorten(t.hash, 10, 8)}</span>
+                          <span className="font-mono text-slate-500">#{t.id} {shorten(t.hash, 10, 8)}</span>
                           <span className="tabular-nums text-slate-900 dark:text-white">{weiToNbl(String(t.value))} NBL</span>
                         </li>
                       ))}
