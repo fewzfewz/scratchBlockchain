@@ -488,15 +488,29 @@ impl BlockExecutor {
         // Build state diff from execution results
         // In a full implementation, this would extract the actual state changes
         // from the EVM's state backend. For now, we store receipts keyed by tx hash.
-        let receipt_pairs: Vec<(Vec<u8>, Vec<u8>)> = block
-            .extrinsics
-            .iter()
-            .zip(receipts.iter())
-            .map(|(tx, receipt)| {
-                let encoded = serde_json::to_vec(receipt).unwrap_or_else(|_| b"{}".to_vec());
-                (tx.hash().to_vec(), encoded)
-            })
-            .collect();
+        // Receipts are keyed by tx hash, so a transaction included again (a
+        // proposer re-including an already executed tx, which then fails on
+        // its nonce) must not replace the receipt of its real execution:
+        // explorers, exchanges and the bridge read that receipt's status.
+        // Receipts are node-local (outside the state root), so skipping the
+        // write does not affect consensus.
+        let mut receipt_pairs: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(receipts.len());
+        let mut seen = std::collections::HashSet::with_capacity(receipts.len());
+        for (tx, receipt) in block.extrinsics.iter().zip(receipts.iter()) {
+            let hash = tx.hash();
+            if !seen.insert(hash) {
+                continue;
+            }
+            if matches!(self.chain_store.get_receipt(&hash), Ok(Some(_))) {
+                warn!(
+                    "Tx {} was already included earlier; keeping its original receipt",
+                    hex::encode(&hash[..8])
+                );
+                continue;
+            }
+            let encoded = serde_json::to_vec(receipt).unwrap_or_else(|_| b"{}".to_vec());
+            receipt_pairs.push((hash.to_vec(), encoded));
+        }
 
         let block_hash = block.hash();
         let block_height = block.header.slot;
@@ -648,22 +662,32 @@ impl BlockProducer {
         // Room for the header, last commit and message framing.
         let mut bytes_left = common::types::MAX_BLOCK_BYTES.saturating_sub(128 * 1024);
 
+        // A transaction that does not fit is skipped, never a reason to stop:
+        // stopping let one oversized tx at the head of the fee order keep
+        // every later block empty. Once a sender's tx is skipped, its later
+        // nonces are skipped too (they could only fail on the nonce gap).
+        let mut skipped_senders = std::collections::HashSet::new();
         for tx in transactions {
-            let tx_bytes = common::wire::encoded_len(&tx).saturating_add(1);
-            if tx_bytes > bytes_left {
-                debug!("Block size budget reached");
-                break;
+            if skipped_senders.contains(&tx.sender) {
+                continue;
             }
-            if total_gas_used + tx.gas_limit <= self.config.max_gas_per_block {
-                bytes_left -= tx_bytes;
-                total_gas_used += tx.gas_limit;
-                valid_transactions.push(tx);
-            } else {
-                debug!(
-                    "Transaction {} exceeds remaining block gas limit",
-                    hex::encode(tx.hash())
-                );
-                break;
+            let tx_bytes = common::wire::encoded_len(&tx).saturating_add(1);
+            let fits_gas = total_gas_used
+                .checked_add(tx.gas_limit)
+                .filter(|g| *g <= self.config.max_gas_per_block);
+            match fits_gas {
+                Some(gas) if tx_bytes <= bytes_left => {
+                    bytes_left -= tx_bytes;
+                    total_gas_used = gas;
+                    valid_transactions.push(tx);
+                }
+                _ => {
+                    debug!(
+                        "Skipping tx {}: does not fit the remaining block gas/size budget",
+                        hex::encode(tx.hash())
+                    );
+                    skipped_senders.insert(tx.sender);
+                }
             }
         }
 
@@ -892,7 +916,16 @@ pub fn validate_block(
     }
     prevalidate_signatures(&block.extrinsics, chain_id);
     let mut gas = 0u64;
+    let mut hashes = std::collections::HashSet::with_capacity(block.extrinsics.len());
     for tx in &block.extrinsics {
+        // A tx can appear once per block: a copy could only fail on its nonce,
+        // and it would take block space for free.
+        if !hashes.insert(tx.hash()) {
+            return Err(format!(
+                "tx {} appears more than once",
+                hex::encode(&tx.hash()[..8])
+            ));
+        }
         gas = gas
             .checked_add(tx.gas_limit)
             .filter(|g| *g <= max_gas_per_block)
@@ -1130,12 +1163,23 @@ mod tests {
 
         let later = Block {
             header: Header::new([0u8; 32], 2),
-            extrinsics: vec![first],
+            extrinsics: vec![first.clone()],
             commit: None,
             last_commit: None,
         };
+        let hash = first.hash();
         let receipts = executor.execute_and_commit(&later).unwrap();
         assert!(!receipts[0].success, "replay in a later block");
+
+        // The failed replay must not overwrite the stored receipt of the
+        // original, successful execution.
+        let stored = executor.chain_store.get_receipt(&hash).unwrap().unwrap();
+        let stored: serde_json::Value = serde_json::from_slice(&stored).unwrap();
+        assert_eq!(
+            stored["success"],
+            serde_json::json!(true),
+            "original receipt was overwritten by a replay"
+        );
     }
 
     fn signed_transfer(seed: u8, nonce: u64) -> Transaction {
@@ -1167,6 +1211,71 @@ mod tests {
         let mut extra = block.clone();
         extra.extrinsics.push(signed_transfer(4, 0));
         assert!(validate_block(&extra, &parent, &[], 0, &TEST_ROOT, 1, 30_000_000).is_err());
+    }
+
+    /// A block carrying the same tx twice is invalid, even when its root and
+    /// proposer signature are otherwise correct.
+    #[tokio::test]
+    async fn block_with_duplicate_tx_is_rejected() {
+        let (mut producer, pool) = make_test_setup();
+        pool.add_transaction(signed_transfer(3, 0)).unwrap();
+        let parent = producer.block_executor.latest_block().unwrap();
+        let mut block = producer.produce_block().await.unwrap();
+        assert!(validate_block(&block, &parent, &[], 0, &TEST_ROOT, 1, 30_000_000).is_ok());
+
+        let dup = block.extrinsics[0].clone();
+        block.extrinsics.push(dup);
+        block.header.extrinsics_root = compute_extrinsics_root(&block.extrinsics);
+        let key = SigningKey::from_bytes(&[1u8; 32]).unwrap();
+        block.header.signature = key.sign(&block.header.hash());
+
+        let err = validate_block(&block, &parent, &[], 0, &TEST_ROOT, 1, 30_000_000)
+            .expect_err("duplicate tx must be rejected");
+        assert!(err.contains("more than once"), "{}", err);
+    }
+
+    /// A tx that does not fit the remaining block gas must be skipped, not
+    /// stop block building: the cheap tx behind it still gets in.
+    #[tokio::test]
+    async fn oversized_tx_does_not_stop_block_building() {
+        let (mut producer, pool) = make_test_setup();
+        let big = |seed: u8, tip: u64| {
+            let key = ed25519_dalek::SigningKey::from_bytes(&[seed; 32]);
+            let mut tx = Transaction::simple_transfer([0; 20], [9; 20], 1, 0, 1);
+            tx.gas_limit = 20_000_000;
+            tx.max_priority_fee_per_gas = tip;
+            tx.sign_with(&key);
+            tx
+        };
+        // Highest fees first: two 20M-gas txs (only one fits in 30M), then a
+        // plain transfer with a lower tip.
+        pool.add_transaction(big(10, 9_000_000_000)).unwrap();
+        pool.add_transaction(big(11, 8_000_000_000)).unwrap();
+        pool.add_transaction(signed_transfer(12, 0)).unwrap();
+
+        let block = producer.produce_block().await.unwrap();
+        assert_eq!(block.extrinsics.len(), 2, "the small tx must not be blocked");
+        let gas: u64 = block.extrinsics.iter().map(|t| t.gas_limit).sum();
+        assert!(gas <= 30_000_000);
+    }
+
+    /// The pool refuses a tx that could never fit in a block (or is below
+    /// intrinsic gas), so it cannot squat at the head of the fee order.
+    #[test]
+    fn pool_rejects_gas_limit_outside_block_bounds() {
+        let (_producer, pool) = make_test_setup();
+        let key = ed25519_dalek::SigningKey::from_bytes(&[13; 32]);
+        let mut tx = Transaction::simple_transfer([0; 20], [9; 20], 1, 0, 1);
+        tx.max_priority_fee_per_gas = 1_000_000_000;
+        tx.gas_limit = 30_000_001;
+        tx.sign_with(&key);
+        assert!(pool.add_transaction(tx.clone()).is_err());
+        tx.gas_limit = u64::MAX;
+        tx.sign_with(&key);
+        assert!(pool.add_transaction(tx.clone()).is_err());
+        tx.gas_limit = 20_999;
+        tx.sign_with(&key);
+        assert!(pool.add_transaction(tx).is_err());
     }
 
     fn precommit_cert(

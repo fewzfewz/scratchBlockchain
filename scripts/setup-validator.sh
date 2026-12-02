@@ -10,6 +10,8 @@ set -euo pipefail
 # ---- Configuration ----
 RPC_URL="${RPC_URL:-https://rpc.testnet.modular-blockchain.io}"
 CHAIN_ID="${CHAIN_ID:-modular-testnet-1}"
+# Unique numeric chain ID signed into txs and votes (must match the network).
+NUMERIC_CHAIN_ID="${NUMERIC_CHAIN_ID:-1}"
 DATA_DIR="${DATA_DIR:-/data/blockchain}"
 VALIDATOR_KEY_PATH="${VALIDATOR_KEY_PATH:-$HOME/.modular/validator_key.json}"
 NODE_HOME="${NODE_HOME:-$HOME/.modular}"
@@ -131,6 +133,7 @@ create_config() {
   cat > /etc/modular/config.toml <<CONFIG
 [network]
 chain_id = "$CHAIN_ID"
+numeric_chain_id = $NUMERIC_CHAIN_ID
 p2p_port = 26656
 rpc_port = 26657
 bootstrap_nodes = ["$BOOTSTRAP_NODES"]

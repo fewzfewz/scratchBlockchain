@@ -403,6 +403,11 @@ impl EvmExecutor {
 
         let mut evm = EVM::new();
         evm.database(&mut self.db);
+        // CHAINID must return this chain's ID. revm defaults to 1 (Ethereum
+        // mainnet), which let EIP-712 signatures made for Ethereum contracts
+        // be replayed against contracts at the same address here, and made
+        // revm reject every tx once the chain ID is not 1.
+        evm.env.cfg.chain_id = self.chain_id;
 
         evm.env.tx.caller = tx.caller;
         evm.env.tx.value = tx.value;
@@ -519,6 +524,11 @@ impl EvmExecutor {
         evm.env.tx.chain_id = None;
         evm.env.cfg.disable_balance_check = true;
         evm.env.cfg.disable_base_fee = true;
+        // Same CHAINID as real execution (the node fixes it at startup).
+        let chain_id = common::consensus_types::consensus_chain_id();
+        if chain_id != 0 {
+            evm.env.cfg.chain_id = chain_id;
+        }
 
         let result = evm
             .transact()

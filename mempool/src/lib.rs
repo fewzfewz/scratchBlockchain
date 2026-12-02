@@ -37,7 +37,16 @@ pub struct MempoolConfig {
 
     /// Chain ID (prevents replay attacks across chains)
     pub chain_id: Option<u64>,
+
+    /// Largest `gas_limit` a transaction may declare: the block gas limit.
+    /// A transaction above it can never be included, so it would sit in the
+    /// pool forever (and, at the head of the fee order, used to stop block
+    /// production) without ever paying a fee.
+    pub max_gas_per_tx: u64,
 }
+
+/// Smallest `gas_limit` accepted: the intrinsic cost of any transaction.
+pub const MIN_TX_GAS: u64 = 21_000;
 
 impl Default for MempoolConfig {
     fn default() -> Self {
@@ -46,6 +55,7 @@ impl Default for MempoolConfig {
             max_per_sender: 100,
             min_fee_per_gas: 1_000_000_000, // 1 Gwei
             chain_id: Some(1),
+            max_gas_per_tx: 30_000_000,
         }
     }
 }
@@ -149,7 +159,17 @@ impl Mempool {
         // (when configured) covers the expected chain ID.
         self.verify_signer(tx)?;
 
-        // Check 3: Minimum fee requirement
+        // Check 3: Gas limit must fit in a block and cover intrinsic gas
+        if tx.gas_limit < MIN_TX_GAS || tx.gas_limit > self.config.max_gas_per_tx {
+            return Err(anyhow!(
+                "Gas limit {} outside [{}, {}]",
+                tx.gas_limit,
+                MIN_TX_GAS,
+                self.config.max_gas_per_tx
+            ));
+        }
+
+        // Check 4: Minimum fee requirement
         if tx.max_priority_fee_per_gas < self.config.min_fee_per_gas {
             return Err(anyhow!(
                 "Transaction fee {} is below minimum {}",
@@ -158,7 +178,7 @@ impl Mempool {
             ));
         }
 
-        // Check 4: Not already in mempool
+        // Check 5: Not already in mempool
         let seen_txs = self.seen_txs.lock();
         if seen_txs.contains(&tx.signature) {
             return Err(anyhow!("Transaction already in mempool"));
@@ -661,6 +681,7 @@ mod tests {
             max_per_sender: 10,
             min_fee_per_gas: 0,
             chain_id: Some(1),
+            max_gas_per_tx: 30_000_000,
         };
         let mempool = Mempool::new(config);
 
