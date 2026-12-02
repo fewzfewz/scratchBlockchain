@@ -228,19 +228,30 @@ export async function submitDeployTx(tx) {
   return parseSubmitTxResponse(text, r.ok)
 }
 
-export async function buildSignedTx({ from, to, valueWei, payload = [], gasLimit = 21000, chainId = 1 }) {
+/**
+ * Intrinsic gas the node charges every transaction (21000 + 16 per non-zero
+ * and 4 per zero payload byte). A gas limit below it is rejected.
+ */
+export function intrinsicGas(payload) {
+  let gas = 21000;
+  for (const b of payload) gas += b === 0 ? 4 : 16;
+  return gas;
+}
+
+export async function buildSignedTx({ from, to, valueWei, payload = [], gasLimit, chainId = 1 }) {
   const kp = loadWalletKeyPair()
   if (!kp) throw new Error('No wallet — create one on /wallet')
   const { nonce } = await fetchBalance(from)
+  const bytes = Array.isArray(payload) ? payload : Array.from(fromHex(String(payload).replace(/^0x/, '')))
   const tx = {
     sender: Array.from(fromHex(from.replace(/^0x/, ''))),
     to: to ? Array.from(fromHex(to.replace(/^0x/, ''))) : null,
     nonce,
     value: Number(valueWei),
-    gas_limit: gasLimit,
+    gas_limit: gasLimit ?? intrinsicGas(bytes),
     max_fee_per_gas: 1e9,
     max_priority_fee_per_gas: 1e9,
-    payload: Array.isArray(payload) ? payload : Array.from(fromHex(String(payload).replace(/^0x/, ''))),
+    payload: bytes,
     chain_id: chainId,
     signature: [],
   }

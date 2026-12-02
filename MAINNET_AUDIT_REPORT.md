@@ -168,7 +168,7 @@ New nodes replay from genesis, and sync trusts whatever chain carries valid cert
 
 ## Proposed remediation order (if you want me to start fixing)
 
-Phase A covers the cheap, isolated, highest-value fixes. **Status: all six are written but not yet compiled or tested** (the disk was full). Run `cargo test --workspace` before relying on them.
+Phase A covers the cheap, isolated, highest-value fixes. **Status: all six are written, compiled, and their unit tests pass** (174 tests in common, execution, mempool, network and node). Not yet exercised on a live multi-node network.
 
 1. **C2 (written):** `mempool::validate_transaction` rejects `gas_limit` outside `[21_000, max_gas_per_tx]` (the new `MempoolConfig::max_gas_per_tx`, set from the block gas limit). `BlockProducer::produce_block` now skips a tx that doesn't fit, along with that sender's later txs, instead of stopping, and uses `checked_add`.
 2. **C1/H5 (written):** new `network.numeric_chain_id`. Startup fails if neither it nor a numeric `chain_id` is set (`NetworkConfig::resolve_chain_id`). All node configs and setup scripts set `numeric_chain_id = 1`, which keeps the current devnet ID. revm `cfg.chain_id` is set. Vote and proposal signing bytes are now `NEBULA_VOTE_V2` / `NEBULA_PROPOSAL_V2` plus the chain ID (`common::consensus_types::set_consensus_chain_id`). **Changing the vote format breaks existing devnet data, so wipe node data dirs.**
@@ -176,6 +176,8 @@ Phase A covers the cheap, isolated, highest-value fixes. **Status: all six are w
 4. **H6 (written):** `load_bft_state` fails startup if the file exists but is unreadable, and `persist_bft_state` fsyncs the parent directory.
 5. **H3 (written, partial):** new `NetworkCommand::SetValidatorSet`. Gossip rejects votes and proposals signed by non-validator keys. It is sent at startup, after each finalized block and after sync. Peer scoring, a persistent node key and IP limits are still open.
 6. **H4 (written):** `handle_block_request` runs on `spawn_blocking`, and `limit` is clamped to `1..=SYNC_BATCH_SIZE`. Per-peer request rate limiting is still open.
+
+**C3 + H11 (written, compiled; updated tests not yet re-run):** every included tx pays intrinsic gas (21,000 + 16/4 per payload byte) at `min(max_fee, base_fee + tip)` and always consumes its nonce, even on failure. The base fee is burned (10% to the treasury), and the tip goes to the proposer (revm coinbase for EVM). The "20% of fees" proposer mint and the treasury mint from nothing are removed. `header.gas_used` = sum of gas limits, validated. Integer EIP-1559 base fee. Pool admission checks nonce (≤100 ahead) and `balance ≥ value + gas_limit·max_fee`. Clients compute the gas limit from the payload. **Requires a data wipe and funded bridge relayer accounts.**
 
 Phase B changes the protocol format: `u128` value, header timestamp, the fee/gas model, the EVM block env. It needs design sign-off.
 

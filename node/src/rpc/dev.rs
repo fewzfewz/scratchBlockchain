@@ -43,9 +43,10 @@ impl DevSigner {
             sender: self.address,
             nonce,
             public_key: [0; 32],
+            // Every tx pays intrinsic gas for its payload.
+            gas_limit: common::types::intrinsic_gas(&payload),
             payload,
             signature: vec![],
-            gas_limit: 21_000,
             max_fee_per_gas: 1_000_000_000,
             max_priority_fee_per_gas: 1_000_000_000,
             chain_id: Some(self.chain_id),

@@ -1,6 +1,6 @@
 import { useState, useEffect, useMemo } from "react";
 import { Page, PageHeader, LiveBadge, Notice, Tabs as KitTabs } from '../components/ui.jsx'
-import { signTx } from "../lib/chain.js";
+import { signTx, intrinsicGas } from "../lib/chain.js";
 import {
   BarChart3, Vote, FileText, PlusCircle, Wallet, TrendingUp,
   TrendingDown, Clock, CheckCircle, XCircle, AlertTriangle,
@@ -34,18 +34,22 @@ function loadWallet() {
   return null;
 }
 
-const buildGovTx = (wallet, payloadObj, nonceVal) => ({
-  sender: Array.from(fromHex(wallet.address.replace("0x", ""))),
-  to: null,
-  nonce: nonceVal,
-  value: 0,
-  gas_limit: 21000,
-  max_fee_per_gas: 1e9,
-  max_priority_fee_per_gas: 1e9,
-  payload: Array.from(new TextEncoder().encode(JSON.stringify(payloadObj))),
-  chain_id: 1,
-  signature: [],
-});
+const buildGovTx = (wallet, payloadObj, nonceVal) => {
+  const payload = Array.from(new TextEncoder().encode(JSON.stringify(payloadObj)));
+  return {
+    sender: Array.from(fromHex(wallet.address.replace("0x", ""))),
+    to: null,
+    nonce: nonceVal,
+    value: 0,
+    // The node charges intrinsic gas for the payload bytes.
+    gas_limit: intrinsicGas(payload),
+    max_fee_per_gas: 1e9,
+    max_priority_fee_per_gas: 1e9,
+    payload,
+    chain_id: 1,
+    signature: [],
+  };
+};
 
 async function submitGovTx(wallet, payloadObj, apiUrl) {
   let nonce = 0;

@@ -169,6 +169,10 @@ impl Mempool {
             ));
         }
 
+        // Check 3b: The gas limit must cover the payload's intrinsic gas, and
+        // the tip cannot exceed the fee cap (both would make the block invalid).
+        tx.check_fee_rules(0).map_err(|e| anyhow!(e))?;
+
         // Check 4: Minimum fee requirement
         if tx.max_priority_fee_per_gas < self.config.min_fee_per_gas {
             return Err(anyhow!(

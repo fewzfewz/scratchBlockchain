@@ -61,12 +61,46 @@ pub struct BlockExecutor {
 
     /// Chain storage with atomic commit support
     pub(crate) chain_store: Arc<ChainStore>,
+
+    /// Fees paid by the last executed block.
+    last_fees: BlockFees,
+}
+
+/// Fees the transactions of one block paid.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BlockFees {
+    /// `gas × base_fee`: removed from the supply.
+    pub burned: u128,
+    /// Everything paid above the base fee: credited to the block's proposer
+    /// (by the executor for native txs, by revm's coinbase for EVM txs).
+    pub tips: u128,
+}
+
+/// The intrinsic fee taken from a sender, with its nonce consumed.
+struct Charge {
+    gas: u64,
+    burned: u128,
+    tip: u128,
+    /// Sender balance after the fee.
+    balance: u128,
+    /// Whether the whole fee could be paid. If not, the sender lost what it
+    /// had and the transaction fails (its nonce is still consumed).
+    paid_in_full: bool,
 }
 
 impl BlockExecutor {
     /// Create a new block executor
     pub fn new(evm: EvmExecutor, chain_store: Arc<ChainStore>) -> Self {
-        Self { evm, chain_store }
+        Self {
+            evm,
+            chain_store,
+            last_fees: BlockFees::default(),
+        }
+    }
+
+    /// Fees paid by the most recently executed block.
+    pub fn last_block_fees(&self) -> BlockFees {
+        self.last_fees
     }
 
     /// `WASMDEPLOY:<name>:<module>`: validate the module and register it under
@@ -91,7 +125,7 @@ impl BlockExecutor {
             return Self::failed_receipt(format!("Invalid WASM module: {}", e));
         }
         match registry.deploy(name, module) {
-            Ok(()) => Self::success_receipt(),
+            Ok(()) => Self::success_receipt(21_000),
             Err(e) => Self::failed_receipt(e.to_string()),
         }
     }
@@ -214,10 +248,10 @@ impl BlockExecutor {
         crate::accounts::encode(balance, nonce)
     }
 
-    fn success_receipt() -> TransactionReceipt {
+    fn success_receipt(gas_used: u64) -> TransactionReceipt {
         TransactionReceipt {
             success: true,
-            gas_used: 21_000,
+            gas_used,
             output: vec![],
             created_address: None,
             revert_reason: None,
@@ -226,9 +260,13 @@ impl BlockExecutor {
     }
 
     pub fn failed_receipt(reason: impl Into<String>) -> TransactionReceipt {
+        Self::failed_receipt_with_gas(reason, 21_000)
+    }
+
+    fn failed_receipt_with_gas(reason: impl Into<String>, gas_used: u64) -> TransactionReceipt {
         TransactionReceipt {
             success: false,
-            gas_used: 21_000,
+            gas_used,
             output: vec![],
             created_address: None,
             revert_reason: Some(reason.into()),
@@ -236,13 +274,21 @@ impl BlockExecutor {
         }
     }
 
-    /// Check the sender's nonce and consume it. Used by tx kinds that carry no
-    /// value (governance, WASM) so a signed tx cannot be replayed.
-    fn consume_nonce(
+    /// Take a transaction's intrinsic fee and consume its nonce (Ethereum
+    /// semantics: once included with the right nonce, a transaction always
+    /// pays and always uses its nonce, even if what it does then fails).
+    /// Before this, failing and non-EVM transactions paid nothing and a
+    /// failed transaction's signature stayed valid forever (a later replay).
+    ///
+    /// `Err` (no state change) when the nonce is wrong or the transaction is
+    /// underpriced or under its intrinsic gas; `validate_block` keeps the last
+    /// two out of valid blocks.
+    fn charge_intrinsic(
         tx: &Transaction,
         chain_store: &ChainStore,
         pending: &StateDiff,
-    ) -> Result<StateDiff, String> {
+        base_fee: u64,
+    ) -> Result<Charge, String> {
         let (balance, nonce) = Self::load_account_state(chain_store, pending, &tx.sender);
         if nonce != tx.nonce {
             return Err(format!(
@@ -250,104 +296,76 @@ impl BlockExecutor {
                 nonce, tx.nonce
             ));
         }
-        Ok(vec![(
-            tx.sender.to_vec(),
-            Some(Self::encode_account_state(balance, nonce + 1)),
-        )])
+        tx.check_fee_rules(base_fee)?;
+        let price = tx
+            .effective_gas_price(base_fee)
+            .ok_or("max fee below the base fee")?;
+        let gas = tx.intrinsic_gas();
+        let fee = gas as u128 * price as u128;
+        let paid = fee.min(balance);
+        let burned = (gas as u128 * base_fee as u128).min(paid);
+        Ok(Charge {
+            gas,
+            burned,
+            tip: paid - burned,
+            balance: balance - paid,
+            paid_in_full: paid == fee,
+        })
     }
 
+    /// Move `tx.value` to the recipient, from a sender that already paid
+    /// its fee (`balance` after the fee, nonce already consumed).
     fn execute_native_transfer(
         tx: &Transaction,
         chain_store: &ChainStore,
         pending: &StateDiff,
+        balance: u128,
+        gas: u64,
     ) -> (TransactionReceipt, StateDiff) {
-        let to = match tx.to {
-            Some(to) => to,
-            None => {
-                return (
-                    Self::failed_receipt("Native executor only supports transfers"),
-                    vec![],
-                );
-            }
+        let next_nonce = tx.nonce + 1;
+        let sender_only = |balance| {
+            vec![(
+                tx.sender.to_vec(),
+                Some(Self::encode_account_state(balance, next_nonce)),
+            )]
         };
-
-        let (sender_balance, sender_nonce) =
-            Self::load_account_state(chain_store, pending, &tx.sender);
-        if sender_nonce != tx.nonce {
+        let Some(to) = tx.to else {
             return (
-                Self::failed_receipt(format!(
-                    "Invalid nonce: expected {}, got {}",
-                    sender_nonce, tx.nonce
-                )),
-                vec![],
+                Self::failed_receipt_with_gas("Native executor only supports transfers", gas),
+                sender_only(balance),
+            );
+        };
+        let value = tx.value as u128;
+        if balance < value {
+            return (
+                Self::failed_receipt_with_gas(
+                    format!("Insufficient balance: need {}, have {}", value, balance),
+                    gas,
+                ),
+                sender_only(balance),
             );
         }
-
-        let gas_fee = tx.gas_limit as u128 * tx.max_fee_per_gas as u128;
-        let total_cost = tx.value as u128 + gas_fee; // both < 2^64·2^64: no overflow
-        if sender_balance < total_cost {
-            return (
-                Self::failed_receipt(format!(
-                    "Insufficient balance: need {}, have {}",
-                    total_cost, sender_balance
-                )),
-                vec![],
-            );
+        // A self-transfer moves nothing (and must not mint `value`).
+        if to == tx.sender {
+            return (Self::success_receipt(gas), sender_only(balance));
         }
-
         let (recipient_balance, recipient_nonce) =
             Self::load_account_state(chain_store, pending, &to);
-        let new_sender_balance = sender_balance - total_cost; // checked above
-                                                              // A self-transfer must see the debit, or it would mint `value`.
-        let recipient_balance = if to == tx.sender {
-            new_sender_balance
-        } else {
-            recipient_balance
-        };
-        let Some(new_recipient_balance) = recipient_balance.checked_add(tx.value as u128) else {
-            return (Self::failed_receipt("Recipient balance overflow"), vec![]);
-        };
-        if to == tx.sender {
+        let Some(new_recipient_balance) = recipient_balance.checked_add(value) else {
             return (
-                Self::success_receipt(),
-                vec![(
-                    tx.sender.to_vec(),
-                    Some(Self::encode_account_state(
-                        new_recipient_balance,
-                        sender_nonce + 1,
-                    )),
-                )],
+                Self::failed_receipt_with_gas("Recipient balance overflow", gas),
+                sender_only(balance),
             );
-        }
-
-        let state_diffs = vec![
-            (
-                tx.sender.to_vec(),
-                Some(Self::encode_account_state(
-                    new_sender_balance,
-                    sender_nonce + 1,
-                )),
-            ),
-            (
-                to.to_vec(),
-                Some(Self::encode_account_state(
-                    new_recipient_balance,
-                    recipient_nonce,
-                )),
-            ),
-        ];
-
-        (
-            TransactionReceipt {
-                success: true,
-                gas_used: 21_000,
-                output: vec![],
-                created_address: None,
-                revert_reason: None,
-                logs: vec![],
-            },
-            state_diffs,
-        )
+        };
+        let mut diffs = sender_only(balance - value);
+        diffs.push((
+            to.to_vec(),
+            Some(Self::encode_account_state(
+                new_recipient_balance,
+                recipient_nonce,
+            )),
+        ));
+        (Self::success_receipt(gas), diffs)
     }
 
     /// Execute all transactions in a block and commit everything atomically.
@@ -370,6 +388,17 @@ impl BlockExecutor {
         let mut receipts = Vec::with_capacity(block.extrinsics.len());
         let mut state_diffs = Vec::new();
         let chain_id = self.evm.chain_id();
+        let base_fee = block.header.base_fee;
+        // Tips go to the proposer: native ones are credited below, EVM ones
+        // by revm to the coinbase.
+        let proposer = crate::accounts::address_of_public_key(&block.header.proposer);
+        self.evm.set_block_env(
+            block.header.slot,
+            base_fee,
+            Address::from_slice(&proposer),
+        );
+        let mut fees = BlockFees::default();
+        let mut native_tips: u128 = 0;
         prevalidate_signatures(&block.extrinsics, chain_id);
         for tx in &block.extrinsics {
             // Authenticate once, before any branch below trusts `tx.sender`.
@@ -386,68 +415,86 @@ impl BlockExecutor {
                 || crate::bridge_mint::is_bridge_mint_payload(body);
             let is_wasm = body.starts_with(execution::WASM_TX_PREFIX);
             let is_wasm_deploy = body.starts_with(execution::WASM_DEPLOY_PREFIX);
-            if is_governance || is_wasm || is_wasm_deploy {
-                match Self::consume_nonce(tx, &self.chain_store, &state_diffs) {
-                    Ok(diffs) => state_diffs.extend(diffs),
-                    Err(e) => {
-                        receipts.push(Self::failed_receipt(e));
-                        continue;
+            let is_native =
+                is_governance || is_wasm || is_wasm_deploy || Self::is_native_transfer(tx);
+
+            if is_native {
+                // Every native kind pays its intrinsic fee first.
+                let charge =
+                    match Self::charge_intrinsic(tx, &self.chain_store, &state_diffs, base_fee) {
+                        Ok(charge) => charge,
+                        Err(e) => {
+                            receipts.push(Self::failed_receipt(e));
+                            continue;
+                        }
+                    };
+                fees.burned += charge.burned;
+                fees.tips += charge.tip;
+                native_tips += charge.tip;
+                let gas = charge.gas;
+                let charged_sender = (
+                    tx.sender.to_vec(),
+                    Some(Self::encode_account_state(charge.balance, tx.nonce + 1)),
+                );
+                if !charge.paid_in_full {
+                    state_diffs.push(charged_sender);
+                    receipts.push(Self::failed_receipt_with_gas(
+                        "Insufficient balance for the transaction fee",
+                        gas,
+                    ));
+                    continue;
+                }
+
+                // (A plain transfer has no payload, so it is none of the
+                // payload kinds above.)
+                if Self::is_native_transfer(tx) {
+                    let (receipt, diffs) = Self::execute_native_transfer(
+                        tx,
+                        &self.chain_store,
+                        &state_diffs,
+                        charge.balance,
+                        gas,
+                    );
+                    state_diffs.extend(diffs);
+                    receipts.push(receipt);
+                    continue;
+                }
+
+                state_diffs.push(charged_sender);
+
+                if crate::governance_store::is_staking_payload(body) {
+                    // Fail the receipt up front if the bond cannot be paid
+                    // (after the fee); the registration itself is applied by
+                    // apply_extrinsics.
+                    match crate::governance_store::staking_bond_amount(body) {
+                        Some(amount) if amount <= charge.balance => {}
+                        Some(amount) => {
+                            receipts.push(Self::failed_receipt_with_gas(
+                                format!("Insufficient balance to bond {}", amount),
+                                gas,
+                            ));
+                            continue;
+                        }
+                        None => {
+                            receipts.push(Self::failed_receipt_with_gas(
+                                "Invalid staking amount",
+                                gas,
+                            ));
+                            continue;
+                        }
                     }
                 }
-            }
 
-            if crate::governance_store::is_staking_payload(body) {
-                // Fail the receipt up front if the bond cannot be paid; the
-                // registration itself is applied by apply_extrinsics.
-                let bond = crate::governance_store::staking_bond_amount(body);
-                let (balance, _) =
-                    Self::load_account_state(&self.chain_store, &state_diffs, &tx.sender);
-                match bond {
-                    Some(amount) if amount <= balance => {}
-                    Some(amount) => {
-                        receipts.push(Self::failed_receipt(format!(
-                            "Insufficient balance to bond {}",
-                            amount
-                        )));
-                        continue;
-                    }
-                    None => {
-                        receipts.push(Self::failed_receipt("Invalid staking amount"));
-                        continue;
-                    }
-                }
-            }
-
-            if is_governance {
-                // Applied afterwards by governance_store::apply_extrinsics.
-                receipts.push(TransactionReceipt {
-                    success: true,
-                    gas_used: 21_000,
-                    output: vec![],
-                    created_address: None,
-                    revert_reason: None,
-                    logs: vec![],
-                });
-                continue;
-            }
-
-            if is_wasm_deploy {
-                receipts.push(Self::execute_wasm_deploy(body, &self.chain_store));
-                continue;
-            }
-
-            // WASM contract call: payload `WASM:<name>:<func>:<arg>`
-            if is_wasm {
-                let receipt = Self::execute_wasm_tx(body, &self.chain_store);
-                receipts.push(receipt);
-                continue;
-            }
-
-            // Native Ed25519 transfer (wallet / SDK transactions)
-            if Self::is_native_transfer(tx) {
-                let (receipt, diffs) =
-                    Self::execute_native_transfer(tx, &self.chain_store, &state_diffs);
-                state_diffs.extend(diffs);
+                let mut receipt = if is_governance {
+                    // Applied afterwards by governance_store::apply_extrinsics.
+                    Self::success_receipt(gas)
+                } else if is_wasm_deploy {
+                    Self::execute_wasm_deploy(body, &self.chain_store)
+                } else {
+                    // WASM contract call: payload `WASM:<name>:<func>:<arg>`
+                    Self::execute_wasm_tx(body, &self.chain_store)
+                };
+                receipt.gas_used = gas;
                 receipts.push(receipt);
                 continue;
             }
@@ -474,16 +521,58 @@ impl BlockExecutor {
                 gas_limit: tx.gas_limit,
                 gas_price: U256::from(tx.max_fee_per_gas),
                 chain_id,
+                gas_priority_fee: Some(U256::from(tx.max_priority_fee_per_gas)),
             };
 
             match self.evm.execute_transaction(stx) {
-                Ok(receipt) => receipts.push(receipt),
+                Ok(receipt) => {
+                    // revm charged `gas_used × effective price`, burned the
+                    // base fee part and paid the tip to the coinbase.
+                    let gas = receipt.gas_used as u128;
+                    let price = tx.effective_gas_price(base_fee).unwrap_or(base_fee) as u128;
+                    fees.burned += gas * base_fee as u128;
+                    fees.tips += gas * price.saturating_sub(base_fee as u128);
+                    receipts.push(receipt);
+                }
                 Err(e) => {
                     warn!("Transaction {} failed: {}", hex::encode(tx.hash()), e);
-                    receipts.push(Self::failed_receipt(format!("{}", e)));
+                    // Rejected before execution (balance, nonce, gas): still
+                    // take the intrinsic fee and the nonce when the nonce is
+                    // right, so the signed tx cannot be replayed later.
+                    match Self::charge_intrinsic(tx, &self.chain_store, &state_diffs, base_fee) {
+                        Ok(charge) => {
+                            fees.burned += charge.burned;
+                            fees.tips += charge.tip;
+                            native_tips += charge.tip;
+                            state_diffs.push((
+                                tx.sender.to_vec(),
+                                Some(Self::encode_account_state(charge.balance, tx.nonce + 1)),
+                            ));
+                            receipts.push(Self::failed_receipt_with_gas(
+                                format!("{}", e),
+                                charge.gas,
+                            ));
+                        }
+                        Err(_) => receipts.push(Self::failed_receipt(format!("{}", e))),
+                    }
                 }
             }
         }
+
+        // Native tips to the proposer (after every tx: the proposer may
+        // also have sent transactions in this block).
+        if native_tips > 0 {
+            let (balance, nonce) =
+                Self::load_account_state(&self.chain_store, &state_diffs, &proposer);
+            state_diffs.push((
+                proposer.to_vec(),
+                Some(Self::encode_account_state(
+                    balance.saturating_add(native_tips),
+                    nonce,
+                )),
+            ));
+        }
+        self.last_fees = fees;
 
         // Build state diff from execution results
         // In a full implementation, this would extract the actual state changes
@@ -656,6 +745,14 @@ impl BlockProducer {
             .get_transactions_for_block(self.config.max_transactions_per_block);
         info!("Tx pool: {} transactions available", transactions.len());
 
+        // The base fee is fixed by the parent; a tx that cannot pay it (or
+        // breaks another fee rule) would make the block invalid.
+        let base_fee = execution::gas::calculate_next_base_fee(
+            parent.header.gas_used,
+            self.config.max_gas_per_block,
+            parent.header.base_fee,
+        );
+
         // Step 2: Calculate gas limits and filter transactions
         let mut total_gas_used = 0u64;
         let mut valid_transactions = Vec::new();
@@ -669,6 +766,11 @@ impl BlockProducer {
         let mut skipped_senders = std::collections::HashSet::new();
         for tx in transactions {
             if skipped_senders.contains(&tx.sender) {
+                continue;
+            }
+            if let Err(e) = tx.check_fee_rules(base_fee) {
+                debug!("Skipping tx {}: {}", hex::encode(tx.hash()), e);
+                skipped_senders.insert(tx.sender);
                 continue;
             }
             let tx_bytes = common::wire::encoded_len(&tx).saturating_add(1);
@@ -695,13 +797,6 @@ impl BlockProducer {
         // must authenticate; see `validate_block`).
         let valid_transactions = self.pre_validate_transactions(valid_transactions);
 
-        // Step 4: Calculate base fee from parent (EIP-1559)
-        let base_fee = execution::gas::calculate_next_base_fee(
-            parent.header.gas_used,
-            self.config.max_gas_per_block,
-            parent.header.base_fee,
-        );
-
         // Step 5: Build extrinsics root (Merkle root of transactions)
         let extrinsics_root = compute_extrinsics_root(&valid_transactions);
 
@@ -715,6 +810,7 @@ impl BlockProducer {
         // Step 6: Build block header
         let mut header = Header::new(parent.hash(), self.current_slot);
         header.base_fee = base_fee;
+        header.gas_used = block_gas(&valid_transactions);
         header.extrinsics_root = extrinsics_root;
         header.state_root = state_root;
         header.next_validators_hash = self.next_validators_hash;
@@ -930,10 +1026,28 @@ pub fn validate_block(
             .checked_add(tx.gas_limit)
             .filter(|g| *g <= max_gas_per_block)
             .ok_or("block exceeds the gas limit")?;
+        tx.check_fee_rules(header.base_fee)
+            .map_err(|e| format!("tx {}: {}", hex::encode(&tx.hash()[..8]), e))?;
         common::validation::verify_tx_signature(tx, chain_id)
             .map_err(|e| format!("tx {}: {}", hex::encode(&tx.hash()[..8]), e))?;
     }
+    if header.gas_used != gas {
+        return Err(format!(
+            "gas used {} != the transactions' gas limits {}",
+            header.gas_used, gas
+        ));
+    }
     Ok(())
+}
+
+/// `header.gas_used`: the sum of the transactions' gas limits. It is what the
+/// next base fee follows, so it must be known when the block is proposed
+/// (before execution) and checkable by every validator without executing.
+/// It overstates actual use (unused gas is not counted back), which only
+/// makes the base fee react faster to demand.
+pub fn block_gas(txs: &[Transaction]) -> u64 {
+    txs.iter()
+        .fold(0u64, |acc, tx| acc.saturating_add(tx.gas_limit))
 }
 
 /// Check every transaction's signature on all cores and remember the valid
@@ -1105,8 +1219,97 @@ mod tests {
         let mut tx = Transaction::simple_transfer([0u8; 20], [0u8; 20], 0, nonce, 1);
         tx.to = None;
         tx.payload = br#"{"action":"vote","proposal_id":1,"choice":"yes"}"#.to_vec();
+        tx.gas_limit = tx.intrinsic_gas();
         tx.sign_with(key);
         tx
+    }
+
+    /// Give the account of `key` 1 token, so its transactions can pay fees.
+    fn fund(chain_store: &ChainStore, key: &ed25519_dalek::SigningKey) -> [u8; 20] {
+        let addr =
+            common::crypto::derive_address_from_public_key(&key.verifying_key().to_bytes());
+        crate::accounts::store(chain_store, &addr, 10u128.pow(18), 0).unwrap();
+        addr
+    }
+
+    /// Sum of all the given accounts' balances.
+    fn total(chain_store: &ChainStore, addrs: &[[u8; 20]]) -> u128 {
+        addrs
+            .iter()
+            .map(|a| crate::accounts::load(chain_store, a).0)
+            .sum()
+    }
+
+    /// Every included tx pays: a governance tx is charged intrinsic gas, a
+    /// transfer that cannot cover its value still pays its fee and uses its
+    /// nonce (so it cannot be replayed later), and nothing is minted: the
+    /// senders lose exactly what is burned plus the proposer's tips.
+    #[test]
+    fn every_tx_pays_and_supply_is_conserved() {
+        let evm = EvmExecutor::with_store(Arc::new(InMemoryStore::default()), 1);
+        let chain_store = Arc::new(ChainStore::new(Arc::new(MemDb::new())));
+        let mut executor = BlockExecutor::new(evm, chain_store.clone());
+        let key = ed25519_dalek::SigningKey::from_bytes(&[21u8; 32]);
+        let sender = fund(&chain_store, &key);
+        let proposer_key = ed25519_dalek::SigningKey::from_bytes(&[22u8; 32]);
+        let proposer =
+            crate::accounts::address_of_public_key(&proposer_key.verifying_key().to_bytes());
+        let recipient = [9u8; 20];
+
+        let mut vote = governance_vote_tx(&key, 0);
+        vote.max_priority_fee_per_gas = 1_000_000_000;
+        vote.sign_with(&key);
+        let mut too_big = Transaction::simple_transfer([0; 20], recipient, u64::MAX, 1, 1);
+        too_big.max_priority_fee_per_gas = 1_000_000_000;
+        too_big.sign_with(&key);
+        let mut ok = Transaction::simple_transfer([0; 20], recipient, 1_000, 2, 1);
+        ok.max_priority_fee_per_gas = 1_000_000_000;
+        ok.sign_with(&key);
+
+        let mut header = Header::new([0; 32], 1);
+        header.base_fee = 400_000_000;
+        header.proposer = proposer_key.verifying_key().to_bytes();
+        let block = Block::new(header, vec![vote.clone(), too_big.clone(), ok.clone()]);
+
+        let parties = [sender, proposer, recipient];
+        let before = total(&chain_store, &parties);
+        let receipts = executor.execute_and_commit(&block).unwrap();
+        assert!(receipts[0].success, "{:?}", receipts[0].revert_reason);
+        assert_eq!(receipts[0].gas_used, vote.intrinsic_gas());
+        assert!(!receipts[1].success, "value above the balance");
+        assert!(receipts[2].success, "{:?}", receipts[2].revert_reason);
+
+        let (_, nonce) = crate::accounts::load(&chain_store, &sender);
+        assert_eq!(nonce, 3, "the failed transfer still used its nonce");
+
+        // Price = min(max_fee 1 gwei, base 0.4 gwei + tip 1 gwei) = 1 gwei:
+        // 0.4 gwei per gas burned, 0.6 gwei per gas tipped.
+        let gas = (vote.intrinsic_gas() + 21_000 + 21_000) as u128;
+        let fees = executor.last_block_fees();
+        assert_eq!(fees.burned, gas * 400_000_000);
+        assert_eq!(fees.tips, gas * 600_000_000);
+        assert_eq!(crate::accounts::load(&chain_store, &proposer).0, fees.tips);
+        assert_eq!(crate::accounts::load(&chain_store, &recipient).0, 1_000);
+        assert_eq!(
+            before - total(&chain_store, &parties),
+            fees.burned,
+            "only the base fee leaves the supply"
+        );
+    }
+
+    /// A tx that cannot pay the block's base fee, or whose gas limit does not
+    /// cover its payload, makes the block invalid.
+    #[test]
+    fn fee_rules_are_enforced() {
+        let key = ed25519_dalek::SigningKey::from_bytes(&[23u8; 32]);
+        let mut tx = governance_vote_tx(&key, 0);
+        assert!(tx.check_fee_rules(1_000_000_000).is_ok());
+        assert!(tx.check_fee_rules(1_000_000_001).is_err(), "below base fee");
+        tx.gas_limit = 21_000;
+        assert!(tx.check_fee_rules(0).is_err(), "under intrinsic gas");
+        let mut tip = Transaction::simple_transfer([0; 20], [1; 20], 1, 0, 1);
+        tip.max_priority_fee_per_gas = tip.max_fee_per_gas + 1;
+        assert!(tip.check_fee_rules(0).is_err(), "tip above the fee cap");
     }
 
     /// Regression: governance / EVM / WASM payloads used to skip signature checks,
@@ -1120,6 +1323,7 @@ mod tests {
 
         let evm = EvmExecutor::with_store(Arc::new(InMemoryStore::default()), 1);
         let chain_store = Arc::new(ChainStore::new(Arc::new(MemDb::new())));
+        fund(&chain_store, &key);
         let mut executor = BlockExecutor::new(evm, chain_store);
 
         let block = Block {
@@ -1148,6 +1352,7 @@ mod tests {
 
         let evm = EvmExecutor::with_store(Arc::new(InMemoryStore::default()), 1);
         let chain_store = Arc::new(ChainStore::new(Arc::new(MemDb::new())));
+        fund(&chain_store, &key);
         let mut executor = BlockExecutor::new(evm, chain_store);
 
         let block = Block {
@@ -1243,6 +1448,7 @@ mod tests {
             let key = ed25519_dalek::SigningKey::from_bytes(&[seed; 32]);
             let mut tx = Transaction::simple_transfer([0; 20], [9; 20], 1, 0, 1);
             tx.gas_limit = 20_000_000;
+            tx.max_fee_per_gas = tip;
             tx.max_priority_fee_per_gas = tip;
             tx.sign_with(&key);
             tx
@@ -1519,9 +1725,11 @@ mod tests {
                 module.as_slice(),
             ]
             .concat();
+            tx.gas_limit = tx.intrinsic_gas();
             tx.sign_with(&key);
             tx
         };
+        fund(&chain_store, &key);
         let mut executor = BlockExecutor::new(evm, chain_store.clone());
         let block = Block::new(Header::new([0; 32], 1), vec![deploy(0), deploy(1)]);
         let receipts = executor.execute_and_commit(&block).unwrap();

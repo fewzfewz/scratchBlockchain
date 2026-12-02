@@ -9,9 +9,17 @@ use std::sync::Arc;
 
 const AA_MAX_BUNDLE: usize = 32;
 
+/// How far ahead of its on-chain nonce a sender may queue transactions.
+pub const MAX_NONCE_AHEAD: u64 = 100;
+
+/// Committed `(balance, nonce)` of an account.
+pub type AccountReader = Arc<dyn Fn(&[u8; 20]) -> (u128, u64) + Send + Sync>;
+
 pub struct TxPool {
     mev: Arc<Mutex<MevMempool>>,
     aa: Arc<Mutex<AccountAbstractionExecutor>>,
+    /// When set, admission checks the sender's committed balance and nonce.
+    accounts: Option<AccountReader>,
 }
 
 impl TxPool {
@@ -19,10 +27,54 @@ impl TxPool {
         Self {
             mev: Arc::new(Mutex::new(MevMempool::new(config, validator_pubkeys))),
             aa: Arc::new(Mutex::new(AccountAbstractionExecutor::new(AA_MAX_BUNDLE))),
+            accounts: None,
         }
     }
 
+    /// Check admissions against committed account state.
+    pub fn with_account_reader(mut self, accounts: AccountReader) -> Self {
+        self.accounts = Some(accounts);
+        self
+    }
+
+    /// Reject what can never execute: a nonce already used or too far
+    /// ahead, or a sender that cannot afford `value + gas_limit × max_fee`.
+    /// Without this, fresh keypairs with no balance could fill the pool (and
+    /// evict paying transactions) with a fee they would never pay.
+    ///
+    /// Checked per transaction against committed state; a sender's other
+    /// pending transactions are not subtracted, so the bound is loose, but
+    /// a sender with no funds is always refused.
+    fn check_account(&self, tx: &Transaction) -> Result<(), String> {
+        let Some(accounts) = &self.accounts else {
+            return Ok(());
+        };
+        let (balance, nonce) = accounts(&tx.sender);
+        if tx.nonce < nonce {
+            return Err(format!(
+                "Nonce too low: account nonce is {}, got {}",
+                nonce, tx.nonce
+            ));
+        }
+        if tx.nonce > nonce.saturating_add(MAX_NONCE_AHEAD) {
+            return Err(format!(
+                "Nonce too far ahead: account nonce is {}, got {} (max {} ahead)",
+                nonce, tx.nonce, MAX_NONCE_AHEAD
+            ));
+        }
+        let cost = (tx.gas_limit as u128 * tx.max_fee_per_gas as u128)
+            .saturating_add(tx.value as u128);
+        if balance < cost {
+            return Err(format!(
+                "Insufficient balance: need {} (value + gas limit × max fee), have {}",
+                cost, balance
+            ));
+        }
+        Ok(())
+    }
+
     pub fn add_transaction(&self, tx: Transaction) -> Result<(), String> {
+        self.check_account(&tx)?;
         self.mev
             .lock()
             .add_transaction(tx)

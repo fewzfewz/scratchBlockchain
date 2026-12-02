@@ -537,7 +537,12 @@ impl Node {
         };
         let validator_pubkeys: Vec<Vec<u8>> =
             validators.iter().map(|v| v.public_key.clone()).collect();
-        let tx_pool = Arc::new(TxPool::new(mempool_config, validator_pubkeys));
+        let pool_accounts = chain_store.clone();
+        let tx_pool = Arc::new(
+            TxPool::new(mempool_config, validator_pubkeys).with_account_reader(Arc::new(
+                move |addr: &[u8; 20]| node::accounts::load(&pool_accounts, addr),
+            )),
+        );
 
         // ================================================================
         // 6b. Initialize Slashing Tracker
@@ -1386,7 +1391,11 @@ impl Node {
                 .await?;
 
         let exec_started = Instant::now();
-        let receipts = self.block_executor.lock().await.execute_and_commit(block)?;
+        let (receipts, fees) = {
+            let mut executor = self.block_executor.lock().await;
+            let receipts = executor.execute_and_commit(block)?;
+            (receipts, executor.last_block_fees())
+        };
         if !block.extrinsics.is_empty() {
             info!(
                 "⏱️ Executed {} txs of block {} in {} ms",
@@ -1395,8 +1404,6 @@ impl Node {
                 exec_started.elapsed().as_millis()
             );
         }
-
-        let total_fees = rewards::total_fees(&receipts, block.header.base_fee);
 
         if !proposer.is_empty() {
             if let Err(e) = node::governance_store::record_block_stats(
@@ -1413,7 +1420,7 @@ impl Node {
 
         let rewards = {
             let mut rm = self.reward_manager.lock().await;
-            rm.process_block(block, proposer, &voters, total_fees)
+            rm.process_block(block, proposer, &voters)
         };
         for (validator, amount) in rewards {
             if amount > 0 {
@@ -1454,15 +1461,21 @@ impl Node {
             warn!("Error applying runtime upgrades: {}", e);
         }
 
-        // Economic engine: burn 50% of fees; 10% to treasury
-        if total_fees > 0 {
-            info!(
-                "🔥 Fee burn: {} tokens burned from block fees",
-                total_fees / 2
+        // Base fees were taken from senders and are gone from accounts: 10%
+        // funds the treasury, the rest is burned. (This used to credit the
+        // treasury from nothing and only log a "burn".) Tips were already
+        // credited to the proposer during execution.
+        if fees.burned > 0 {
+            let to_treasury = fees.burned / 10;
+            debug!(
+                "🔥 Block {}: {} burned, {} to treasury, {} in tips",
+                block.header.slot,
+                fees.burned - to_treasury,
+                to_treasury,
+                fees.tips
             );
             if let Err(e) =
-                node::governance_store::collect_treasury_fee(&self.state_trie, total_fees / 10)
-                    .await
+                node::governance_store::collect_treasury_fee(&self.state_trie, to_treasury).await
             {
                 warn!("Treasury fee collection failed: {}", e);
             }
@@ -1931,16 +1944,18 @@ impl Node {
             .iter()
             .filter(|t| t.sender == address && t.nonce >= onchain)
             .count() as u64;
+        let payload = serde_json::to_vec(&serde_json::json!({
+            "action": "evidence",
+            "evidence": evidence,
+        }))?;
         let mut tx = common::types::Transaction {
             sender: address,
             nonce: onchain + pending,
             public_key: [0; 32],
-            payload: serde_json::to_vec(&serde_json::json!({
-                "action": "evidence",
-                "evidence": evidence,
-            }))?,
+            payload: payload.clone(),
             signature: vec![],
-            gas_limit: 21_000,
+            // Every tx pays intrinsic gas for its payload.
+            gas_limit: common::types::intrinsic_gas(&payload),
             max_fee_per_gas: 1_000_000_000,
             max_priority_fee_per_gas: 1_000_000_000,
             chain_id: Some(self.chain_id),

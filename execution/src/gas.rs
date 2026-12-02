@@ -101,31 +101,32 @@ impl GasMeter {
     }
 }
 
-/// Calculate base fee for next block (EIP-1559)
+/// Base fee for the next block (EIP-1559), in integer arithmetic so every node
+/// computes exactly the same value (the old f64 version could differ across
+/// platforms, and `header.gas_used` was never set, so it only ever fell).
+///
+/// The target is half the gas limit. Above it the base fee rises by up to
+/// 1/8 (at least 1, so it can climb back from 0); below it, it falls by up
+/// to 1/8.
 pub fn calculate_next_base_fee(
     parent_gas_used: u64,
     parent_gas_limit: u64,
     parent_base_fee: u64,
 ) -> u64 {
-    const TARGET_GAS_USED: f64 = 0.5; // Target 50% block utilization
-    const BASE_FEE_MAX_CHANGE_DENOMINATOR: u64 = 8;
+    const BASE_FEE_MAX_CHANGE_DENOMINATOR: u128 = 8;
 
-    if parent_gas_limit == 0 {
+    let target = (parent_gas_limit / 2) as u128;
+    if target == 0 {
         return parent_base_fee;
     }
-
-    let gas_used_ratio = parent_gas_used as f64 / parent_gas_limit as f64;
-
-    if gas_used_ratio > TARGET_GAS_USED {
-        // Increase base fee
-        let delta = parent_base_fee / BASE_FEE_MAX_CHANGE_DENOMINATOR;
-        let increase = ((gas_used_ratio - TARGET_GAS_USED) * 2.0 * delta as f64) as u64;
-        parent_base_fee + increase.max(1)
-    } else if gas_used_ratio < TARGET_GAS_USED {
-        // Decrease base fee
-        let delta = parent_base_fee / BASE_FEE_MAX_CHANGE_DENOMINATOR;
-        let decrease = ((TARGET_GAS_USED - gas_used_ratio) * 2.0 * delta as f64) as u64;
-        parent_base_fee.saturating_sub(decrease)
+    let used = parent_gas_used as u128;
+    let base = parent_base_fee as u128;
+    if used > target {
+        let delta = (base * (used - target) / target / BASE_FEE_MAX_CHANGE_DENOMINATOR).max(1);
+        u64::try_from(base + delta).unwrap_or(u64::MAX)
+    } else if used < target {
+        let delta = base * (target - used) / target / BASE_FEE_MAX_CHANGE_DENOMINATOR;
+        (base - delta.min(base)) as u64
     } else {
         parent_base_fee
     }
@@ -176,5 +177,11 @@ mod tests {
         // Block less than half full - base fee decreases
         let base_fee = calculate_next_base_fee(2_000_000, 10_000_000, 1_000_000_000);
         assert!(base_fee < 1_000_000_000);
+        // Exact EIP-1559 values: a full block +12.5%, an empty one -12.5%.
+        assert_eq!(calculate_next_base_fee(10_000_000, 10_000_000, 1_000_000_000), 1_125_000_000);
+        assert_eq!(calculate_next_base_fee(0, 10_000_000, 1_000_000_000), 875_000_000);
+        // It can climb back from zero, and never overflows.
+        assert_eq!(calculate_next_base_fee(10_000_000, 10_000_000, 0), 1);
+        assert_eq!(calculate_next_base_fee(10_000_000, 10_000_000, u64::MAX), u64::MAX);
     }
 }

@@ -7,27 +7,13 @@
 //! - Slashing penalties
 
 use common::types::Block;
-use execution::evm::TransactionReceipt;
 use std::collections::HashMap;
-
-/// Fees actually paid in a block. Failed receipts (bad signature, nonce, balance)
-/// were never charged to the sender, so they must not be paid out as rewards.
-pub fn total_fees(receipts: &[TransactionReceipt], base_fee: u64) -> u128 {
-    receipts
-        .iter()
-        .filter(|r| r.success)
-        .map(|r| (r.gas_used as u128).saturating_mul(base_fee as u128))
-        .fold(0u128, u128::saturating_add)
-}
 
 /// Reward configuration for the blockchain
 #[derive(Debug, Clone)]
 pub struct RewardConfig {
     /// Base block reward (in native tokens)
     pub base_block_reward: u128,
-
-    /// Percentage of fees that goes to proposer (rest burned or distributed)
-    pub proposer_fee_percentage: u8,
 
     /// Reward for validators who participated in finality
     pub vote_reward: u128,
@@ -41,7 +27,6 @@ impl Default for RewardConfig {
     fn default() -> Self {
         Self {
             base_block_reward: 10_000_000_000_000_000_000, // 10 tokens (assuming 10^18 decimals)
-            proposer_fee_percentage: 20,                   // 20% of fees to proposer
             vote_reward: 1_000_000_000_000_000_000,        // 1 token per vote
             slash_penalty_percentage: 5,                   // 5% stake slashed
         }
@@ -73,20 +58,16 @@ impl RewardCalculator {
         block: &Block,
         proposer: Vec<u8>,
         voters: &[Vec<u8>],
-        total_fees: u128,
     ) -> HashMap<Vec<u8>, u128> {
+        // Only issuance is paid here. Fees are not: the proposer receives the
+        // tips its transactions actually paid (credited during execution),
+        // where this used to mint "20% of fees" on top, from nothing.
         let mut rewards: HashMap<Vec<u8>, u128> = HashMap::new();
 
         // 1. Base block reward for proposer
         let proposer_reward = self.config.base_block_reward;
-        let entry = rewards.entry(proposer.clone()).or_insert(0);
-        *entry = entry.saturating_add(proposer_reward);
-
-        // 2. Fee distribution (proposer gets percentage, rest burned)
-        let proposer_fees =
-            total_fees.saturating_mul(self.config.proposer_fee_percentage as u128) / 100;
         let entry = rewards.entry(proposer).or_insert(0);
-        *entry = entry.saturating_add(proposer_fees);
+        *entry = entry.saturating_add(proposer_reward);
 
         // 3. Vote rewards for validators who voted
         if !voters.is_empty() {
@@ -164,11 +145,10 @@ impl RewardManager {
         block: &Block,
         proposer: Vec<u8>,
         voters: &[Vec<u8>],
-        total_fees: u128,
     ) -> HashMap<Vec<u8>, u128> {
         let rewards = self
             .calculator
-            .calculate_block_rewards(block, proposer, voters, total_fees);
+            .calculate_block_rewards(block, proposer, voters);
 
         // Add to pending rewards
         for (validator, amount) in &rewards {
@@ -213,11 +193,10 @@ mod tests {
         let proposer = vec![1u8];
         let voters = vec![vec![1u8], vec![2u8], vec![3u8]];
         let block = Block::genesis();
-        let total_fees = 1000;
 
-        let rewards = calc.calculate_block_rewards(&block, proposer.clone(), &voters, total_fees);
+        let rewards = calc.calculate_block_rewards(&block, proposer.clone(), &voters);
 
-        // Proposer should get base reward + fees
+        // Proposer should get the base reward
         assert!(rewards.get(&proposer).unwrap() > &0);
 
         // Each voter should get vote reward
@@ -242,37 +221,7 @@ mod tests {
         // Regression: 1e19 used to be cast to i64, wrapping negative, so it was never paid.
         let mut calc = RewardCalculator::new(RewardConfig::default());
         let proposer = vec![9u8];
-        let rewards = calc.calculate_block_rewards(&Block::genesis(), proposer.clone(), &[], 0);
+        let rewards = calc.calculate_block_rewards(&Block::genesis(), proposer.clone(), &[]);
         assert_eq!(rewards[&proposer], 10_000_000_000_000_000_000u128);
-    }
-
-    #[test]
-    fn test_huge_fees_do_not_overflow() {
-        let mut calc = RewardCalculator::new(RewardConfig::default());
-        let proposer = vec![9u8];
-        let rewards =
-            calc.calculate_block_rewards(&Block::genesis(), proposer.clone(), &[], u128::MAX);
-        assert!(rewards[&proposer] > 0);
-    }
-
-    fn receipt(success: bool, gas_used: u64) -> TransactionReceipt {
-        TransactionReceipt {
-            success,
-            gas_used,
-            output: vec![],
-            created_address: None,
-            revert_reason: None,
-            logs: vec![],
-        }
-    }
-
-    #[test]
-    fn test_failed_receipts_pay_no_fees() {
-        let receipts = vec![receipt(true, 21_000), receipt(false, 21_000)];
-        assert_eq!(total_fees(&receipts, 10), 210_000);
-        assert_eq!(
-            total_fees(&[receipt(true, u64::MAX)], u64::MAX),
-            (u64::MAX as u128) * (u64::MAX as u128)
-        );
     }
 }

@@ -30,6 +30,16 @@ const TX_DOMAIN = new TextEncoder().encode("NEBULA_TX_V1");
  * (common/src/types.rs): a domain tag, a length-prefixed payload, and
  * presence tags on `chainId` / `to` so no two transactions share an encoding.
  */
+/**
+ * Intrinsic gas the node charges every transaction (21000 + 16 per non-zero
+ * and 4 per zero payload byte). A gas limit below it is rejected.
+ */
+export function intrinsicGas(payload: Uint8Array): number {
+  let gas = 21000;
+  for (const b of payload) gas += b === 0 ? 4 : 16;
+  return gas;
+}
+
 export function transactionSigningBytes(tx: {
   sender: Uint8Array;
   nonce: number;
@@ -111,7 +121,7 @@ export class Wallet {
     const rawPayload = tx.data
       ? hexToBytes(tx.data.startsWith("0x") ? tx.data.slice(2) : tx.data)
       : new Uint8Array();
-    const gasLimit = Number(tx.gasLimit ?? 21000);
+    const gasLimit = Number(tx.gasLimit ?? intrinsicGas(rawPayload));
     const maxFeePerGas = Number(tx.maxFeePerGas ?? 1000000000);
     // Node mempools reject priority fees below 1 gwei.
     const maxPriorityFeePerGas = Number(tx.maxPriorityFeePerGas ?? 1000000000);
@@ -220,7 +230,7 @@ export class ConnectedWallet {
     const body = new TextEncoder().encode(JSON.stringify(action));
     return this.sendTransaction({
       data: "0x" + bytesToHex(body),
-      gasLimit: 21000,
+      gasLimit: intrinsicGas(body),
       chainId: 1,
       nonce,
     });

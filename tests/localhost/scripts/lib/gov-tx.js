@@ -9,15 +9,26 @@ const fromHex = (hex) => {
   return b;
 };
 
+/**
+ * Intrinsic gas the node charges every transaction (21000 + 16 per non-zero
+ * and 4 per zero payload byte). A gas limit below it is rejected.
+ */
+function intrinsicGas(payload) {
+  let gas = 21000;
+  for (const b of payload) gas += b === 0 ? 4 : 16;
+  return gas;
+}
+
 function buildGovTx(wallet, payloadObj, nonceVal) {
+  const payload = Array.from(Buffer.from(JSON.stringify(payloadObj)));
   return {
     sender: Array.from(fromHex(wallet.address.replace('0x', ''))),
     nonce: nonceVal,
     value: 0,
-    gas_limit: 21000,
+    gas_limit: intrinsicGas(payload),
     max_fee_per_gas: 1e9,
     max_priority_fee_per_gas: 1e9,
-    payload: Array.from(Buffer.from(JSON.stringify(payloadObj))),
+    payload,
     chain_id: 1,
     to: null,
     signature: [],
