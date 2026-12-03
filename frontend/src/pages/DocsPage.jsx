@@ -286,7 +286,7 @@ export default function DocsPage() {
                 {[
                   { icon: Zap, title: 'High Performance', desc: 'Sub-second finality and about 9k transfers per second of execution per core.' },
                   { icon: Shield, title: 'Secure', desc: 'Ed25519 signatures, BFT finality and a verified state root in every block.' },
-                  { icon: Layers, title: 'Modular', desc: 'Pluggable consensus, execution, and data availability layers.' },
+                  { icon: Layers, title: 'Modular', desc: 'Separate consensus, execution, storage and networking layers. (Data availability sampling and ZK proofs are not implemented yet.)' },
                 ].map(({ icon: Icon, title, desc }) => (
                   <div key={title} className="p-5 rounded-xl glass-strong hover:-translate-y-0.5 hover:shadow-lg hover:shadow-blue-500/5 transition-all">
                     <div className="w-9 h-9 rounded-lg bg-gradient-to-br from-blue-600 to-cyan-600 flex items-center justify-center text-white shadow-md mb-3">

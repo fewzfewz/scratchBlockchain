@@ -112,6 +112,10 @@ Proposer equivocation (several signed proposals in one round) is not turned into
 ### H8 — "Modular" components are stubs (`da/`, `zk/`, `rollup/`)
 `KzgCommitment` is SHA-256 Merkle, `ZkProver::verify` compares SHA-256 hashes (anyone can forge it), and DA sampling is not connected. Anything that trusts `verify_state_transition` is trivially bypassed. **Fix:** remove these crates from the mainnet build or put them behind a feature flag, and stop advertising them. Integrating real DA is a separate project.
 
+**H8 status (done):**
+- The node binary does not link `da`, `zk` or `rollup`. The test `node/tests/no_placeholder_crates.rs` walks the `Cargo.lock` graph from `node` and fails if any of them appears.
+- Each of those crates now opens with a NOT FOR PRODUCTION banner, and the frontend docs no longer claim pluggable data availability.
+
 ### H9 — Bridge trust model (`interop/contracts/Bridge.sol`, `node/src/bridge_mint.rs`, `node/src/rpc/bridge.rs`)
 - **Owner can drain the bridge:** `addRelayer`/`updateRequiredSignatures` are `onlyOwner` with no timelock. One compromised owner key can add its own relayers and unlock everything.
 - `MessageLib.hash` omits `address(this)`, so signatures replay across redeployments that share the same chain pair.
@@ -156,6 +160,16 @@ With 18 decimals, the maximum transfer is about 18.44 tokens per transaction, wh
 
 ### H12 — No weak subjectivity or state sync
 New nodes replay from genesis, and sync trusts whatever chain carries valid certificates from keys that may have unbonded long ago. That leaves room for long-range attacks. **Fix:** a trusted checkpoint `(height, hash)` in config, state-sync snapshots, and an unbonding period longer than the trusting period.
+
+**H12 status (done; tests pass):**
+- **Trusted checkpoints:** `network.trusted_checkpoints = [{ height, hash }]`, or the env var `NODE_NETWORK_TRUSTED_CHECKPOINTS="h:0xhash,…"`. A malformed value refuses to start.
+- **Startup check:** if the stored block at a checkpoint height differs, the node refuses to start.
+- **Sync checks:**
+  - A peer serving a different block at a checkpoint height is disconnected.
+  - If the trusted block doesn't extend the local chain, the local chain is a fork: the node stops with a fatal error (wipe and resync).
+  - The node won't leave sync, and so won't vote, while below the highest checkpoint.
+- **Unbonding period:** `UNBONDING_BLOCKS` went from 100 blocks (about 5 minutes) to 201,600 (7 days at 3 s), which is also the maximum evidence age. Checkpoints must be newer than this.
+- **Still open:** state-sync snapshots. New nodes still replay from genesis.
 
 ---
 

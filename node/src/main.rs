@@ -328,6 +328,8 @@ struct Node {
     max_gas_per_block: u64,
     /// Set when our state diverged from a finalized block; the node stops.
     fatal_error: Option<String>,
+    /// Trusted (height, hash) checkpoints; see `node::checkpoints`.
+    checkpoints: node::checkpoints::Checkpoints,
 
     // Consensus
     bft_engine: Arc<Mutex<BftEngine>>,
@@ -774,6 +776,29 @@ impl Node {
         );
 
         let max_gas_per_block = config.security.max_gas_per_block;
+
+        // Weak subjectivity: the chain we already hold must contain every
+        // trusted checkpoint we have reached.
+        let checkpoints = config.network.checkpoints()?;
+        checkpoints.check_local(|height| {
+            let Some(data) = chain_store
+                .get_block_by_height(height)
+                .map_err(|e| e.to_string())?
+            else {
+                return Ok(None);
+            };
+            serde_json::from_slice::<Block>(&data)
+                .map(|b| Some(b.hash()))
+                .map_err(|e| format!("stored block {} is unreadable: {}", height, e))
+        })?;
+        if let Some(highest) = checkpoints.highest() {
+            info!(
+                "🧭 {} trusted checkpoint(s); sync must reach height {} before voting",
+                checkpoints.len(),
+                highest
+            );
+        }
+
         let evidence_key = {
             let seed: [u8; 32] = signing_key
                 .to_bytes()
@@ -790,6 +815,7 @@ impl Node {
             chain_id,
             max_gas_per_block,
             fatal_error: None,
+            checkpoints,
             bft_engine,
             finality_gadget,
             block_executor,
@@ -1335,6 +1361,15 @@ impl Node {
             }
             None => return Err("Block has no commit certificate".into()),
         }
+        if let Some(want) = self.checkpoints.at(block.header.slot) {
+            if *want != block.hash() {
+                return Err(format!(
+                    "block at checkpoint height {} is not the trusted checkpoint",
+                    block.header.slot
+                )
+                .into());
+            }
+        }
         let consensus = EnhancedConsensus::new(validators);
         if let Err(e) = consensus.verify_block(block) {
             warn!("Invalid block: {}", e);
@@ -1820,7 +1855,39 @@ impl Node {
                 );
                 break;
             }
-            if block.header.parent_hash != self.current_tip_hash()? {
+            let tip_hash = self.current_tip_hash()?;
+            match self.checkpoints.check_synced(
+                slot,
+                &block.hash(),
+                &block.header.parent_hash,
+                &tip_hash,
+            ) {
+                node::checkpoints::Verdict::Ok => {}
+                node::checkpoints::Verdict::WrongBlock { height } => {
+                    warn!(
+                        "Sync: {} served a block at checkpoint height {} that is not the trusted one — dropping it",
+                        peer, height
+                    );
+                    let _ = self
+                        .network_cmd_sender
+                        .send(NetworkCommand::DisconnectPeer(peer))
+                        .await;
+                    self.syncing = false;
+                    self.sync_requested = true;
+                    return Ok(());
+                }
+                node::checkpoints::Verdict::LocalFork { height } => {
+                    self.fatal_error = Some(format!(
+                        "the trusted checkpoint block at height {} does not extend our chain: \
+                         the stored chain below it is a fork. Wipe the data directory and resync.",
+                        height
+                    ));
+                    // The main loop stops the node on `fatal_error`.
+                    self.syncing = false;
+                    return Ok(());
+                }
+            }
+            if block.header.parent_hash != tip_hash {
                 warn!(
                     "Sync: block at slot {} has mismatched parent — stopping",
                     slot
@@ -1856,6 +1923,22 @@ impl Node {
         // If the peer sent fewer blocks than the batch size, we've reached the
         // end of its chain. Reset consensus to the synced tip and resume.
         if total_received < SYNC_BATCH_SIZE as usize && advanced > 0 {
+            // A chain that ends before the highest trusted checkpoint is not
+            // the canonical one (or the peer is behind): keep syncing from
+            // someone else instead of voting on it.
+            if let Some(cp) = self.checkpoints.highest().filter(|cp| tip < *cp) {
+                warn!(
+                    "Sync: {}'s chain ends at {}, below the trusted checkpoint {} — trying another peer",
+                    peer, tip, cp
+                );
+                let _ = self
+                    .network_cmd_sender
+                    .send(NetworkCommand::DisconnectPeer(peer))
+                    .await;
+                self.syncing = false;
+                self.sync_requested = true;
+                return Ok(());
+            }
             self.finish_sync(pending_events).await?;
             return Ok(());
         }

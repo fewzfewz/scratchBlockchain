@@ -1,6 +1,7 @@
 pub mod accounts;
 pub mod block_producer;
 pub mod bridge_mint;
+pub mod checkpoints;
 pub mod circuit_breaker;
 pub mod evm_store;
 pub mod faucet;

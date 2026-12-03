@@ -104,6 +104,31 @@ pub struct NetworkConfig {
     /// Peer connection timeout in seconds (default: 10)
     #[serde(default = "default_peer_timeout_secs")]
     pub peer_timeout_secs: u64,
+
+    /// Trusted `(height, block hash)` checkpoints (weak subjectivity, see
+    /// `node::checkpoints`). Take them from a source you trust, newer than
+    /// the unbonding period. Env: `NODE_NETWORK_TRUSTED_CHECKPOINTS =
+    /// "height:0xhash,height:0xhash"` (replaces the file's list).
+    #[serde(default)]
+    pub trusted_checkpoints: Vec<TrustedCheckpoint>,
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
+pub struct TrustedCheckpoint {
+    pub height: u64,
+    /// 0x-hex block hash.
+    pub hash: String,
+}
+
+impl NetworkConfig {
+    /// The parsed checkpoints.
+    pub fn checkpoints(&self) -> Result<node::checkpoints::Checkpoints, String> {
+        node::checkpoints::Checkpoints::parse(
+            self.trusted_checkpoints
+                .iter()
+                .map(|c| (c.height, c.hash.as_str())),
+        )
+    }
 }
 
 /// Consensus configuration
@@ -473,10 +498,39 @@ impl NodeConfig {
         if let Ok(val) = env::var("NODE_VALIDATOR_ENABLED") {
             self.validator.enabled = val.parse().unwrap_or(false);
         }
+        if let Ok(val) = env::var("NODE_NETWORK_TRUSTED_CHECKPOINTS") {
+            match node::checkpoints::Checkpoints::parse_list(&val) {
+                Ok(list) => {
+                    self.network.trusted_checkpoints = list
+                        .into_iter()
+                        .map(|(height, hash)| TrustedCheckpoint { height, hash })
+                        .collect();
+                }
+                // Keep it so `validate` refuses to start: silently ignoring
+                // a mistyped checkpoint would disable the protection.
+                Err(e) => {
+                    self.network.trusted_checkpoints = vec![TrustedCheckpoint {
+                        height: 0,
+                        hash: format!("invalid NODE_NETWORK_TRUSTED_CHECKPOINTS: {}", e),
+                    }]
+                }
+            }
+        }
     }
 
     /// Validate configuration for consistency and safety
     fn validate(&self) -> Result<(), anyhow::Error> {
+        if let Some(bad) = self
+            .network
+            .trusted_checkpoints
+            .iter()
+            .find(|c| c.hash.starts_with("invalid "))
+        {
+            anyhow::bail!("{}", bad.hash);
+        }
+        if let Err(e) = self.network.checkpoints() {
+            anyhow::bail!("Invalid trusted checkpoint: {}", e);
+        }
         // Validate ports are within valid range
         if self.network.p2p_port == 0 {
             anyhow::bail!("Invalid P2P port: {}", self.network.p2p_port);
@@ -524,6 +578,7 @@ impl NodeConfig {
                 bootstrap_nodes: vec![],
                 max_peers: 50,
                 peer_timeout_secs: 10,
+                trusted_checkpoints: vec![],
             },
             consensus: ConsensusConfig {
                 block_time_ms: 3000,
