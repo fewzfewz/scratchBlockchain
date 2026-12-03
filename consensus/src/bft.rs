@@ -107,6 +107,10 @@ pub struct BftEngine {
 
     validators: HashMap<Vec<u8>, ValidatorInfo>,
     total_stake: u128,
+    /// Hash of the chain tip this height builds on (the proposed block's
+    /// parent); seeds the proposer schedule. Advanced by `decide`, and set by
+    /// the node at startup and after sync (`set_parent_hash`).
+    parent_hash: Hash,
 
     proposal: Option<Proposal>,
 
@@ -157,6 +161,7 @@ impl BftEngine {
         signing_key: crypto::SigningKey,
     ) -> Self {
         let mut engine = Self {
+            parent_hash: [0; 32],
             public_key,
             signing_key,
             height: start_height,
@@ -634,6 +639,8 @@ impl BftEngine {
         self.step = Step::Commit;
         let mut events = vec![BftEvent::FinalizeBlock(block, proposer)];
 
+        // The decided block is the tip the next height builds on.
+        self.parent_hash = hash;
         self.height += 1;
         self.round = 0;
         self.step = Step::Propose;
@@ -703,12 +710,21 @@ impl BftEngine {
             .map(|(hash, _)| hash)
     }
 
+    /// Set the chain tip the current height builds on.
+    pub fn set_parent_hash(&mut self, parent_hash: Hash) {
+        self.parent_hash = parent_hash;
+    }
+
+    pub fn parent_hash(&self) -> Hash {
+        self.parent_hash
+    }
+
     fn select_proposer(&self, height: u64, round: u64) -> Vec<u8> {
         let set = self
             .validators
             .values()
             .map(|v| (v.public_key.as_slice(), v.stake));
-        match common::consensus_types::select_proposer(set, height, round) {
+        match common::consensus_types::select_proposer(set, &self.parent_hash, height, round) {
             Some(pk) => pk,
             None => {
                 tracing::error!("No validators with stake configured!");

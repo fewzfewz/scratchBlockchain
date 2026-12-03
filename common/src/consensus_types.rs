@@ -54,15 +54,28 @@ pub fn is_one_third_plus(stake: u128, total_stake: u128) -> bool {
     total_stake > 0 && stake.saturating_mul(3) > total_stake
 }
 
-/// Stake-weighted proposer for `(height, round)`.
+/// Stake-weighted proposer for `(height, round)` on top of `parent_hash`.
 ///
-/// A point is drawn from `[0, total_stake)` with SHA-256(height || round) and
+/// `parent_hash` is the hash of the chain tip the proposal builds on (the
+/// proposed block's `header.parent_hash`). Mixing it in means the schedule
+/// is only known one block ahead: with `(height, round)` alone every future
+/// proposer was public forever, so attackers could line up a DoS against
+/// each one in advance. (The previous proposer can grind its block's hash to
+/// bias the next pick slightly; it cannot choose it outright.)
+///
+/// A point is drawn from `[0, total_stake)` with
+/// SHA-256(domain || parent_hash || height || round) and
 /// the validators, sorted by public key, are walked until their cumulative
 /// stake passes it. A validator's chance of proposing is therefore its share
 /// of the stake, so a tiny validator (or one with no node behind it) only
 /// costs the rounds its stake is worth. Zero-stake validators never propose.
 /// Every node must call this with the same set to agree on the proposer.
-pub fn select_proposer<'a, I>(validators: I, height: u64, round: u64) -> Option<Vec<u8>>
+pub fn select_proposer<'a, I>(
+    validators: I,
+    parent_hash: &Hash,
+    height: u64,
+    round: u64,
+) -> Option<Vec<u8>>
 where
     I: IntoIterator<Item = (&'a [u8], u128)>,
 {
@@ -75,8 +88,9 @@ where
         return None;
     }
 
-    let mut seed_input = Vec::with_capacity(32);
-    seed_input.extend_from_slice(b"NEBULA_PROPOSER_V1");
+    let mut seed_input = Vec::with_capacity(64);
+    seed_input.extend_from_slice(b"NEBULA_PROPOSER_V2");
+    seed_input.extend_from_slice(parent_hash);
     seed_input.extend_from_slice(&height.to_le_bytes());
     seed_input.extend_from_slice(&round.to_le_bytes());
     let seed = crate::crypto::hash(&seed_input);
@@ -436,7 +450,7 @@ mod proposer_tests {
         let mut counts = [0usize; 4];
         for h in 0..10_000u64 {
             let set = keys.iter().zip(stakes).map(|(k, s)| (k.as_slice(), s));
-            let pk = select_proposer(set, h, 0).unwrap();
+            let pk = select_proposer(set, &[0; 32], h, 0).unwrap();
             counts[keys.iter().position(|k| *k == pk).unwrap()] += 1;
         }
         assert!(counts[3] > 9_500, "heavy validator proposed {counts:?}");
@@ -451,17 +465,38 @@ mod proposer_tests {
         for h in 0..200u64 {
             let fwd = select_proposer(
                 [(a.as_slice(), 5u128), (b.as_slice(), 0), (c.as_slice(), 7)],
+                &[0; 32],
                 h,
                 1,
             );
             let rev = select_proposer(
                 [(c.as_slice(), 7u128), (b.as_slice(), 0), (a.as_slice(), 5)],
+                &[0; 32],
                 h,
                 1,
             );
             assert_eq!(fwd, rev);
             assert_ne!(fwd.as_deref(), Some(b.as_slice()));
         }
-        assert_eq!(select_proposer([(a.as_slice(), 0u128)], 1, 0), None);
+        assert_eq!(
+            select_proposer([(a.as_slice(), 0u128)], &[0; 32], 1, 0),
+            None
+        );
+    }
+
+    /// The parent hash reshuffles the schedule: without it, every future
+    /// proposer was known in advance.
+    #[test]
+    fn schedule_depends_on_parent_hash() {
+        let keys: Vec<Vec<u8>> = (0u8..8).map(|i| vec![i; 32]).collect();
+        let pick = |parent: [u8; 32], h: u64| {
+            select_proposer(keys.iter().map(|k| (k.as_slice(), 1u128)), &parent, h, 0)
+        };
+        let differs = (0..200u64)
+            .filter(|h| pick([1; 32], *h) != pick([2; 32], *h))
+            .count();
+        // 8 equal validators: a different parent changes the pick ~7/8 of the time.
+        assert!(differs > 140, "only {differs}/200 picks changed");
+        assert_eq!(pick([1; 32], 5), pick([1; 32], 5), "deterministic");
     }
 }

@@ -521,6 +521,7 @@ pub async fn record_turn(
     trie: &Arc<Mutex<PatriciaTrie>>,
     certifying: &[ValidatorInfo],
     slot: u64,
+    parent_hash: &[u8; 32],
     proposer_pubkey: &[u8],
 ) -> Result<(), String> {
     let mut validators = load_validators(trie).await?;
@@ -534,6 +535,7 @@ pub async fn record_turn(
         certifying
             .iter()
             .map(|v| (v.public_key.as_slice(), v.stake)),
+        parent_hash,
         slot.saturating_add(1),
         0,
     )
@@ -694,6 +696,7 @@ mod tests {
         for slot in 1..MIN_DOWNTIME_BLOCKS {
             let expected = common::consensus_types::select_proposer(
                 set.iter().map(|v| (v.public_key.as_slice(), v.stake)),
+                &[0; 32],
                 slot + 1,
                 0,
             )
@@ -704,7 +707,9 @@ mod tests {
             } else {
                 expected
             };
-            record_turn(&trie, &set, slot, &actual).await.unwrap();
+            record_turn(&trie, &set, slot, &[0; 32], &actual)
+                .await
+                .unwrap();
         }
         assert!(misses >= 3, "test needs several misses, got {}", misses);
         assert!(load_validators(&trie)
@@ -753,6 +758,7 @@ mod tests {
             slot += 1;
             let expected = common::consensus_types::select_proposer(
                 set.iter().map(|v| (v.public_key.as_slice(), v.stake)),
+                &[0; 32],
                 slot + 1,
                 0,
             )
@@ -763,7 +769,9 @@ mod tests {
             } else {
                 expected
             };
-            record_turn(&trie, &set, slot, &actual).await.unwrap();
+            record_turn(&trie, &set, slot, &[0; 32], &actual)
+                .await
+                .unwrap();
         }
         let entry = load_validators(&trie)
             .await

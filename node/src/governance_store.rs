@@ -728,9 +728,10 @@ pub async fn record_block_stats(
     trie: &Arc<Mutex<PatriciaTrie>>,
     certifying: &[consensus::ValidatorInfo],
     slot: u64,
+    parent_hash: &[u8; 32],
     proposer_pubkey: &[u8],
 ) -> Result<(), String> {
-    crate::staking::record_turn(trie, certifying, slot, proposer_pubkey).await
+    crate::staking::record_turn(trie, certifying, slot, parent_hash, proposer_pubkey).await
 }
 
 /// Load active validators for BFT / finality hot-reload (stake + delegated).
@@ -788,11 +789,12 @@ mod tests {
                 engine_set
                     .iter()
                     .map(|v| (v.public_key.as_slice(), v.stake)),
+                &[0; 32],
                 slot + 1,
                 0,
             )
             .unwrap();
-            record_block_stats(&trie, &engine_set, slot, &proposer)
+            record_block_stats(&trie, &engine_set, slot, &[0; 32], &proposer)
                 .await
                 .unwrap();
         }

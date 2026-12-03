@@ -218,6 +218,12 @@ New nodes replay from genesis, and sync trusts whatever chain carries valid cert
 - **Early installs and warnings:** new binaries can be installed early, because rules are gated on the active spec in state. An upcoming upgrade that the binary can't run is logged on every block, and `/runtime/version` reports `binary_supported_spec_version`.
 - **Test:** `old_binary_halts_after_activation_height`.
 
+**Medium status, proposer schedule (done; tests pass):**
+- **Seed:** `select_proposer` now hashes the chain tip, i.e. the proposed block's `parent_hash`, with height and round (domain `NEBULA_PROPOSER_V2`). The schedule is known only one block ahead; before, every future proposer was public forever.
+- **Wiring:** the BFT engine tracks the tip. It advances on decide, and the node sets it at startup and after sync. Miss accounting (`record_turn`) uses the block's own `parent_hash`.
+- **Tests:** the multi-node simulations pass, plus `schedule_depends_on_parent_hash`.
+- **Remaining bias:** the previous proposer can grind its block hash to bias the next pick slightly. A VRF or threshold randomness beacon would remove this.
+
 **Low**
 - `GenesisValidator.commission_rate: f64`. The doc comment says the transport is mplex, but it is yamux. 150 lines of commented-out code in `crypto.rs`. The timeout poll runs every 1 ms. `lockedTokens` is never decremented. `BlockProducer.validator_address` is dead code. The docs (`FEATURES*.md`, `CAPABILITIES.md`) claim more than the code delivers.
 

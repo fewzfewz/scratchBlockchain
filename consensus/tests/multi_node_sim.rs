@@ -212,6 +212,9 @@ impl Sim {
             let prev = self.nodes[i].finalized.insert(h, b);
             assert!(prev.is_none() || prev == Some(b), "sync conflicts at {h}");
         }
+        // The proposer schedule is seeded by the tip: take it from the peer.
+        let tip = self.nodes[j].engine.parent_hash();
+        self.nodes[i].engine.set_parent_hash(tip);
         let events = self.nodes[i].engine.reset_to_height(target);
         self.handle_events(i, events);
     }
@@ -403,8 +406,11 @@ impl Sim {
     fn restart(&mut self, i: usize) {
         let safety = self.nodes[i].engine.safety_state();
         let height = self.nodes[i].engine.height;
+        // Like the node: the tip comes from its (persisted) chain.
+        let tip = self.nodes[i].engine.parent_hash();
         let key = SigningKey::from_bytes(&self.nodes[i].key_bytes).unwrap();
         let mut engine = BftEngine::new(key.public_key(), self.infos.clone(), height, key);
+        engine.set_parent_hash(tip);
         engine.restore_safety_state(safety);
         self.nodes[i].engine = engine;
         self.nodes[i].seen.clear();

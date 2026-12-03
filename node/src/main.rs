@@ -641,6 +641,14 @@ impl Node {
             bft_start_height,
             signing_key.clone(),
         );
+        // The proposer schedule is seeded by the tip this height builds on.
+        {
+            let tip_hash = match chain_store.get_block_by_height(chain_tip)? {
+                Some(data) => serde_json::from_slice::<Block>(&data)?.hash(),
+                None => Block::genesis().hash(),
+            };
+            engine.set_parent_hash(tip_hash);
+        }
         if let Some(saved) = load_bft_state(&bft_state_path)? {
             info!(
                 "🔐 Restored BFT safety state (last signed {:?}, locked: {})",
@@ -1578,6 +1586,7 @@ impl Node {
                 &self.state_trie,
                 &certifying,
                 block.header.slot,
+                &block.header.parent_hash,
                 &proposer,
             )
             .await
@@ -2031,8 +2040,10 @@ impl Node {
         // BFT height h finalizes block slot h-1, so a chain tip of `tip`
         // corresponds to resuming consensus at height tip+2.
         let bft_height = tip + 2;
+        let tip_hash = self.current_tip_hash()?;
         let events = {
             let mut engine = self.bft_engine.lock().await;
+            engine.set_parent_hash(tip_hash);
             engine.reset_to_height(bft_height)
         };
         {
