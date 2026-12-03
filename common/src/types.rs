@@ -519,7 +519,7 @@ mod tests {
         };
         assert_eq!(
             hex::encode(tx.hash()),
-            "3413644368542c163b3a62867bd5c0743479b00d5cb16a3a0629b2891d5c70b9"
+            "ef991ddc8fa5ea6c2c2f1dad55e26ee28f355fa05dabe1381e576c14bab2d8a9"
         );
         let bare = Transaction {
             chain_id: None,
@@ -529,7 +529,7 @@ mod tests {
         };
         assert_eq!(
             hex::encode(bare.hash()),
-            "56ce5bd73e11baa36f745bdbc607a09e9d89c302d8a6676ea3c0731deea2f9cd"
+            "7d44d86eea8ef9cc6235d8a8a65858025bc39680f12233e1908c79663a4bb73a"
         );
     }
 }

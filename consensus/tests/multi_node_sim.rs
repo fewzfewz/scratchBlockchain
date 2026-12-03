@@ -169,7 +169,9 @@ impl Sim {
     fn handle_events(&mut self, i: usize, events: Vec<BftEvent>) {
         for event in events {
             match event {
-                BftEvent::BroadcastVote(v) => self.broadcast(i, ConsensusMessage::Vote(v)),
+                BftEvent::BroadcastVote(v) | BftEvent::RelayVote(v) => {
+                    self.broadcast(i, ConsensusMessage::Vote(v))
+                }
                 BftEvent::BroadcastProposal(p) => self.broadcast(i, ConsensusMessage::Proposal(p)),
                 BftEvent::FinalizeBlock(block, _) => {
                     let cert = block.commit.as_ref().expect("finalized block has a cert");

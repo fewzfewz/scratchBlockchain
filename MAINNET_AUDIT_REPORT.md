@@ -70,7 +70,7 @@ Receipts are keyed only by the transaction hash. `validate_block` does not rejec
 - Gossipsub runs without peer scoring. The libp2p identity is regenerated on every start, so bootstrap `/p2p/<id>` addresses break and bans don't persist. Kademlia uses defaults. There are no per-IP or subnet caps.
 - **Fix:** give the gossip validator a snapshot of the validator set and `Reject` non-validator votes and proposals from non-proposers. Enable `peer_score_params` with topic scores. Persist the node key. Add per-IP and subnet connection limits. Document a sentry-node topology for validators.
 
-**H3 status (written, not compiled):**
+**H3 status (done; tests pass):**
 - Done:
   - The libp2p key is persisted at `<data_dir>/node_key` (0600). A corrupt file is a startup error.
   - Gossipsub peer scoring is on: each invalid message costs -50·n², positive credit is capped at 50, and more than 4 peers behind one IP are penalized. The node's reputation is fed in as the application score.
@@ -88,7 +88,7 @@ Receipts are keyed only by the transaction hash. `validate_block` does not rejec
 `handle_block_request` reads and JSON-decodes up to 16 MB of blocks synchronously inside the same `select!` loop that drives BFT timeouts. Inbound requests are not rate-limited. `start_height + limit - 1` underflows when `limit = 0`. A peer that spams requests makes the validator miss rounds.
 - **Fix:** serve sync from a separate task using a read-only snapshot. Rate-limit per peer, clamp `limit` to `1..=SYNC_BATCH_SIZE`, and return the stored raw bytes without re-decoding.
 
-**H4 status (written, not compiled):**
+**H4 status (done; tests pass):**
 - Done:
   - Sync is served from a spawned task with a blocking read (Phase A), and `limit` is clamped.
   - Inbound block requests are rate-limited per peer (5/s, burst 10). Excess requests are dropped and lightly penalized.
@@ -120,7 +120,11 @@ Proposer equivocation (several signed proposals in one round) is not turned into
 - The Nebula→ETH unlock uses an admin-token queue held in node memory, not consensus. `req.eth_recipient` overrides the recipient (`rpc/bridge.rs:422`), and `req.eth_rpc_url` makes the node fetch a URL the caller chooses (admin-only SSRF).
 - **Fix:** owner → Gnosis Safe plus a 48h timelock, with a separate pause guardian. Hash `address(this)` and `block.chainid`. Use balance-delta accounting. Dedupe by `(txHash, logIndex)` or `messageId`. Add rate limits and caps on both sides. Allow relayer rotation through governance. Make unlock a consensus-recorded burn whose recipient comes from the signed transaction, with relayer ECDSA attestations, mirroring the mint flow.
 
-**H9 status (written; contract tests pass, Rust not compiled):**
+**H7 follow-up (found by the multi-node simulations once compiled):**
+- **Proof of lock is re-sent.** Gossip delivers each message once, so after a partition, validators that missed a round's prevotes never accepted the re-proposal, while the locked validators accepted nothing else. The heights stalled for good. `re_propose` now also relays the prevotes for its `valid_round` (`BftEvent::RelayVote`, not persisted).
+- **A double-signer's second vote now counts.** Only the first vote per validator was counted, so a Byzantine validator that showed different prevotes to different nodes could make a valid proof of lock impossible to verify. Each double-signer's second vote is now kept, one per (round, step, validator), and counts toward its own block's tally, as in Tendermint.
+
+**H9 status (done; Hardhat and Rust tests pass):**
 - `Bridge.sol`:
   - Relayer, threshold, token, guardian, limit-raise and ownership changes go through a 48h timelock: schedule the exact calldata, then call. The guardian can cancel a scheduled call, pause, and lower limits. Only the owner (meant to be a Safe) can unpause. `Ownable2Step`; renouncing ownership is disabled.
   - The unlock hash binds `address(this)`, `block.chainid` and a domain tag.
@@ -223,7 +227,7 @@ Phase A covers the cheap, isolated, highest-value fixes. **Status: all six are w
 
 **Decisions:** **WASM removed** (H2 closed): executor, `wasmtime`, registry, `/deploy_wasm`, `/call_wasm`, `/wasm/contracts`, frontend page; the pool rejects `WASM:` payloads. **Consensus: keep the custom BFT engine and fix H7** (`valid_round`/POL rules, proposal-equivocation evidence, multi-node tests) rather than migrate to CometBFT.
 
-**H7 (written, not compiled):** proposals carry `valid_round` (signed, `NEBULA_PROPOSAL_V3`). The engine follows Algorithm 1: the proposer re-proposes its valid block with its POL round (lines 14-19); a fresh proposal is prevoted unless locked elsewhere (22); a re-proposal waits for +2/3 prevotes in `valid_round` and is prevoted unless locked after it (28); a polka locks and precommits in the prevote step and always updates the valid block (36); a nil polka precommits nil (44); +2/3 precommits in any round of the height decide (49); past-round votes and proposals are kept. Without the polka'd block it precommits nil. At most 2 proposals per round are kept (no more 512-entry `clear()`), and a second one yields `ProposalEquivocationEvidence` (signed headers only), slashed on chain via the `proposal_evidence` staking action. Timeouts are still scheduled on entering a step (not after +2/3 of any vote, as in the paper): a liveness-only difference. Still open: model checking against the Quint/TLA+ spec.
+**H7 (done; unit tests and multi-node simulations pass):** proposals carry `valid_round` (signed, `NEBULA_PROPOSAL_V3`). The engine follows Algorithm 1: the proposer re-proposes its valid block with its POL round (lines 14-19); a fresh proposal is prevoted unless locked elsewhere (22); a re-proposal waits for +2/3 prevotes in `valid_round` and is prevoted unless locked after it (28); a polka locks and precommits in the prevote step and always updates the valid block (36); a nil polka precommits nil (44); +2/3 precommits in any round of the height decide (49); past-round votes and proposals are kept. Without the polka'd block it precommits nil. At most 2 proposals per round are kept (no more 512-entry `clear()`), and a second one yields `ProposalEquivocationEvidence` (signed headers only), slashed on chain via the `proposal_evidence` staking action. Timeouts are still scheduled on entering a step (not after +2/3 of any vote, as in the paper): a liveness-only difference. Still open: model checking against the Quint/TLA+ spec.
 
 Phase B changes the protocol format: `u128` value, header timestamp, the fee/gas model, the EVM block env. It needs design sign-off.
 

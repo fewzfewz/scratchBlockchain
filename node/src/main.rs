@@ -921,6 +921,14 @@ impl Node {
                     .await?;
             }
 
+            BftEvent::RelayVote(vote) => {
+                self.network_cmd_sender
+                    .send(NetworkCommand::BroadcastConsensusMessage(
+                        ConsensusMessage::Vote(vote),
+                    ))
+                    .await?;
+            }
+
             BftEvent::BroadcastProposal(proposal) => {
                 self.persist_bft_state().await?;
                 info!("Broadcasting proposal for round {}", proposal.round);
