@@ -541,9 +541,11 @@ impl RpcServer {
             .and(warp::get())
             .and(warp::query::<BridgeBurnsQuery>())
             .and(with_arc(chain_store.clone()))
-            .and_then(|_, q: BridgeBurnsQuery, chain_store: Arc<ChainStore>| async move {
-                handle_bridge_burns(q, chain_store).await
-            });
+            .and_then(
+                |_, q: BridgeBurnsQuery, chain_store: Arc<ChainStore>| async move {
+                    handle_bridge_burns(q, chain_store).await
+                },
+            );
 
         // POST /bridge/mint — relayer mint on Nebula after Ethereum lock
         let bridge_mint = warp::path!("bridge" / "mint")

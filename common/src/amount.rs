@@ -60,7 +60,10 @@ mod tests {
         let json = serde_json::to_string(&big).unwrap();
         assert_eq!(json, format!("{{\"v\":\"{}\"}}", u128::MAX));
         assert_eq!(serde_json::from_str::<T>(&json).unwrap(), big);
-        assert_eq!(serde_json::from_str::<T>("{\"v\":42}").unwrap(), T { v: 42 });
+        assert_eq!(
+            serde_json::from_str::<T>("{\"v\":42}").unwrap(),
+            T { v: 42 }
+        );
         assert!(serde_json::from_str::<T>("{\"v\":-1}").is_err());
         assert!(serde_json::from_str::<T>("{\"v\":1.5}").is_err());
         let packed = crate::wire::encode(&big).unwrap();

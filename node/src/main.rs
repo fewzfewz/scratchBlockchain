@@ -23,7 +23,7 @@ use libp2p::request_response::{RequestId, ResponseChannel};
 use libp2p::PeerId;
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
@@ -405,7 +405,29 @@ impl Node {
         let data_dir = &config.storage.data_dir;
         fs::create_dir_all(data_dir)?;
 
-        let base_store = ChainStore::open(data_dir)?.inner().clone();
+        // The database must hold this genesis and storage format; otherwise
+        // refuse to start, or reset the chain data if the operator opted in
+        // (see `node::data_dir`).
+        let manifest = node::data_dir::Manifest::new(
+            config.network.resolve_chain_id()?,
+            &fs::read(&genesis_path)?,
+        );
+        let allow_reset = std::env::var("NODE_STORAGE_RESET_ON_INCOMPATIBLE")
+            .map(|v| v == "true" || v == "1")
+            .unwrap_or(false);
+        if let node::data_dir::Status::Incompatible(reason) =
+            node::data_dir::prepare(Path::new(data_dir), &manifest, allow_reset)?
+        {
+            tracing::warn!(
+                "🧹 Reset chain data in {} ({}); keys kept, starting from genesis",
+                data_dir,
+                reason
+            );
+        }
+
+        let base_store = ChainStore::open(node::data_dir::db_path(Path::new(data_dir)))?
+            .inner()
+            .clone();
         let staged = Arc::new(StagedStore::new(base_store));
         let kv_store: Arc<dyn storage::KeyValueStore> = staged.clone();
         let chain_store = Arc::new(ChainStore::new(kv_store.clone()));
@@ -505,6 +527,7 @@ impl Node {
             staged.commit(meta)?;
             info!("🌱 Genesis state root {}", hex::encode(root));
         }
+        node::data_dir::write_manifest(Path::new(data_dir), &manifest)?;
         if chain_store.get_state_root()?.is_none() {
             return Err(
                 "Database has no state root (created before Phase 3). Wipe the data directory and restart."
@@ -1117,8 +1140,7 @@ impl Node {
                         .await
                     {
                         warn!("Could not submit proposal evidence: {}", e);
-                        self.reported_equivocators
-                            .remove(&evidence.first.proposer);
+                        self.reported_equivocators.remove(&evidence.first.proposer);
                     }
                 }
             }

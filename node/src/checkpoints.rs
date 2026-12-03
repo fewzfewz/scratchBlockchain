@@ -119,7 +119,13 @@ impl Checkpoints {
     }
 
     /// Check a block about to be applied by sync on top of our tip.
-    pub fn check_synced(&self, height: u64, hash: &BlockHash, parent: &BlockHash, tip: &BlockHash) -> Verdict {
+    pub fn check_synced(
+        &self,
+        height: u64,
+        hash: &BlockHash,
+        parent: &BlockHash,
+        tip: &BlockHash,
+    ) -> Verdict {
         match self.0.get(&height) {
             None => Verdict::Ok,
             Some(want) if want != hash => Verdict::WrongBlock { height },
@@ -153,7 +159,10 @@ mod tests {
     #[test]
     fn local_chain_must_match() {
         let cps = Checkpoints::parse([(10, h(1).as_str())]).unwrap();
-        assert!(cps.check_local(|_| Ok(None)).is_ok(), "not synced that far yet");
+        assert!(
+            cps.check_local(|_| Ok(None)).is_ok(),
+            "not synced that far yet"
+        );
         assert!(cps.check_local(|_| Ok(Some([1; 32]))).is_ok());
         assert!(cps.check_local(|_| Ok(Some([9; 32]))).is_err());
     }

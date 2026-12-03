@@ -178,10 +178,19 @@ mod tests {
         let base_fee = calculate_next_base_fee(2_000_000, 10_000_000, 1_000_000_000);
         assert!(base_fee < 1_000_000_000);
         // Exact EIP-1559 values: a full block +12.5%, an empty one -12.5%.
-        assert_eq!(calculate_next_base_fee(10_000_000, 10_000_000, 1_000_000_000), 1_125_000_000);
-        assert_eq!(calculate_next_base_fee(0, 10_000_000, 1_000_000_000), 875_000_000);
+        assert_eq!(
+            calculate_next_base_fee(10_000_000, 10_000_000, 1_000_000_000),
+            1_125_000_000
+        );
+        assert_eq!(
+            calculate_next_base_fee(0, 10_000_000, 1_000_000_000),
+            875_000_000
+        );
         // It can climb back from zero, and never overflows.
         assert_eq!(calculate_next_base_fee(10_000_000, 10_000_000, 0), 1);
-        assert_eq!(calculate_next_base_fee(10_000_000, 10_000_000, u64::MAX), u64::MAX);
+        assert_eq!(
+            calculate_next_base_fee(10_000_000, 10_000_000, u64::MAX),
+            u64::MAX
+        );
     }
 }

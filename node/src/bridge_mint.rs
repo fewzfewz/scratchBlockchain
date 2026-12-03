@@ -81,7 +81,12 @@ pub async fn store_config(
 }
 
 pub fn minted_key(bridge: &[u8; 20], message_id: u64) -> Vec<u8> {
-    [MINTED_PREFIX, bridge.as_slice(), message_id.to_be_bytes().as_slice()].concat()
+    [
+        MINTED_PREFIX,
+        bridge.as_slice(),
+        message_id.to_be_bytes().as_slice(),
+    ]
+    .concat()
 }
 
 pub fn already_minted(chain_store: &ChainStore, bridge: &[u8; 20], message_id: u64) -> bool {
@@ -171,7 +176,14 @@ pub async fn apply(
     put(&minted_key(&bridge.address, lock.message_id), &[1u8])?;
     put(TOTAL_MINTED_KEY, &total.to_le_bytes())?;
     if let Some((start, used)) = window {
-        put(MINT_WINDOW_KEY, &[start.to_le_bytes().as_slice(), used.to_le_bytes().as_slice()].concat())?;
+        put(
+            MINT_WINDOW_KEY,
+            &[
+                start.to_le_bytes().as_slice(),
+                used.to_le_bytes().as_slice(),
+            ]
+            .concat(),
+        )?;
     }
     Ok(amount)
 }
@@ -265,7 +277,10 @@ mod tests {
         }
     }
 
-    fn mint_tx(signers: &[&ed25519_dalek::SigningKey], lock: EthLock) -> common::types::Transaction {
+    fn mint_tx(
+        signers: &[&ed25519_dalek::SigningKey],
+        lock: EthLock,
+    ) -> common::types::Transaction {
         let attestations = signers
             .iter()
             .map(|k| attest(k, 1, &bridge_id(), &lock))
@@ -365,15 +380,19 @@ mod tests {
     #[tokio::test]
     async fn burn_records_unlock_and_is_bounded_by_minted_supply() {
         let (trie, chain) = setup(2, 0).await;
-        apply(&trie, &chain, &mint_tx(&[&relayer(1), &relayer(2)], lock(1, 100)), 1)
-            .await
-            .unwrap();
+        apply(
+            &trie,
+            &chain,
+            &mint_tx(&[&relayer(1), &relayer(2)], lock(1, 100)),
+            1,
+        )
+        .await
+        .unwrap();
         let user = relayer(7);
         let mut tx = common::types::Transaction::simple_transfer([0; 20], [0; 20], 0, 0, 1);
         tx.to = None;
-        tx.sender = common::crypto::derive_address_from_public_key(
-            &user.verifying_key().to_bytes(),
-        );
+        tx.sender =
+            common::crypto::derive_address_from_public_key(&user.verifying_key().to_bytes());
         crate::accounts::store(&chain, &tx.sender, 500, 1).unwrap();
         tx.payload = format!(
             r#"{{"action":"bridge_burn","eth_recipient":"0x{}"}}"#,

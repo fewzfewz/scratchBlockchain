@@ -395,10 +395,8 @@ impl BlockExecutor {
                             continue;
                         }
                         None => {
-                            receipts.push(Self::failed_receipt_with_gas(
-                                "Invalid staking amount",
-                                gas,
-                            ));
+                            receipts
+                                .push(Self::failed_receipt_with_gas("Invalid staking amount", gas));
                             continue;
                         }
                     }
@@ -479,10 +477,8 @@ impl BlockExecutor {
                                 tx.sender.to_vec(),
                                 Some(Self::encode_account_state(charge.balance, tx.nonce + 1)),
                             ));
-                            receipts.push(Self::failed_receipt_with_gas(
-                                format!("{}", e),
-                                charge.gas,
-                            ));
+                            receipts
+                                .push(Self::failed_receipt_with_gas(format!("{}", e), charge.gas));
                         }
                         Err(_) => receipts.push(Self::failed_receipt(format!("{}", e))),
                     }
@@ -1172,8 +1168,7 @@ mod tests {
 
     /// Give the account of `key` 1 token, so its transactions can pay fees.
     fn fund(chain_store: &ChainStore, key: &ed25519_dalek::SigningKey) -> [u8; 20] {
-        let addr =
-            common::crypto::derive_address_from_public_key(&key.verifying_key().to_bytes());
+        let addr = common::crypto::derive_address_from_public_key(&key.verifying_key().to_bytes());
         crate::accounts::store(chain_store, &addr, 10u128.pow(18), 0).unwrap();
         addr
     }
@@ -1392,7 +1387,10 @@ mod tests {
         let (mut producer, _pool) = make_test_setup();
         let parent = producer.block_executor.latest_block().unwrap();
         let block = producer.produce_block().await.unwrap();
-        assert!(block.header.timestamp >= unix_now_secs() - 5, "set to the wall clock");
+        assert!(
+            block.header.timestamp >= unix_now_secs() - 5,
+            "set to the wall clock"
+        );
         assert!(validate_block(&block, &parent, &[], 0, &TEST_ROOT, 1, 30_000_000).is_ok());
 
         let key = SigningKey::from_bytes(&[1u8; 32]).unwrap();
@@ -1437,7 +1435,11 @@ mod tests {
         pool.add_transaction(signed_transfer(12, 0)).unwrap();
 
         let block = producer.produce_block().await.unwrap();
-        assert_eq!(block.extrinsics.len(), 2, "the small tx must not be blocked");
+        assert_eq!(
+            block.extrinsics.len(),
+            2,
+            "the small tx must not be blocked"
+        );
         let gas: u64 = block.extrinsics.iter().map(|t| t.gas_limit).sum();
         assert!(gas <= 30_000_000);
     }

@@ -62,8 +62,7 @@ impl TxPool {
                 nonce, tx.nonce, MAX_NONCE_AHEAD
             ));
         }
-        let cost = (tx.gas_limit as u128 * tx.max_fee_per_gas as u128)
-            .saturating_add(tx.value);
+        let cost = (tx.gas_limit as u128 * tx.max_fee_per_gas as u128).saturating_add(tx.value);
         if balance < cost {
             return Err(format!(
                 "Insufficient balance: need {} (value + gas limit × max fee), have {}",

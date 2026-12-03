@@ -194,6 +194,15 @@ New nodes replay from genesis, and sync trusts whatever chain carries valid cert
 - **Signatures:** `crypto::verify_signature`, which covers votes, proposals, certificates and evidence, plus the transaction and legacy consensus checks now use `verify_strict`. Test: `small_order_key_signatures_are_rejected`. `verify_batch` is documented as sequential.
 - **Low:** removed 179 lines of commented-out code from `crypto.rs`.
 
+**Medium status, storage (done; tests pass):**
+- **Durable block writes:** RocksDB batches, which carry every block commit, are written with `sync=true`. The database also uses `atomic_flush` across column families and `paranoid_checks`. The WAL cap is a real 256 MB `max_wal_size_mb`; the old `max_db_size_mb` was being misused as the WAL size.
+- **State pruning:** native state is flat (latest values only), and orphaned trie nodes are already garbage-collected after block pruning. Historical state is not kept, so there is nothing more to prune.
+- **Data-directory compatibility** (`node/src/data_dir.rs`):
+  - The chain database now lives in `{data_dir}/chaindb`.
+  - `chain_manifest.json` records the storage format, chain ID and genesis hash. A mismatch, or the old layout, refuses to start.
+  - With `NODE_STORAGE_RESET_ON_INCOMPATIBLE=true`, set on the Render devnet services only, the node instead deletes the chain data and BFT state and starts from the new genesis. Keys are kept.
+  - The new CI job `storage-format.yml` fails if files that define the on-disk format change without a `STORAGE_FORMAT` bump.
+
 **Low**
 - `GenesisValidator.commission_rate: f64`. The doc comment says the transport is mplex, but it is yamux. 150 lines of commented-out code in `crypto.rs`. The timeout poll runs every 1 ms. `lockedTokens` is never decremented. `BlockProducer.validator_address` is dead code. The docs (`FEATURES*.md`, `CAPABILITIES.md`) claim more than the code delivers.
 

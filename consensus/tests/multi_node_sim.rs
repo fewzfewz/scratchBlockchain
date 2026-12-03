@@ -491,7 +491,10 @@ fn equivocating_validator_cannot_fork_and_is_caught() {
             // Byzantine proposer.
             for e in &sim.nodes[i].proposal_evidence {
                 assert!(e.is_valid(), "seed {seed}: invalid proposal evidence");
-                assert_eq!(e.first.proposer, byz_pk, "evidence against an honest proposer");
+                assert_eq!(
+                    e.first.proposer, byz_pk,
+                    "evidence against an honest proposer"
+                );
             }
         }
     }

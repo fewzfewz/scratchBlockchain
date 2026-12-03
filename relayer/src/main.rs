@@ -222,7 +222,10 @@ impl Relayer {
             .map(|(k, v)| (*k, v.clone()))
             .collect();
         for (id, pending) in locks {
-            let status = match self.nebula_get(&format!("/bridge/attestations/{}", id)).await {
+            let status = match self
+                .nebula_get(&format!("/bridge/attestations/{}", id))
+                .await
+            {
                 Ok(s) => s,
                 Err(e) => {
                     warn!("No Nebula node reachable: {}", e);
@@ -459,10 +462,8 @@ async fn main() -> Result<()> {
         .eth("eth_chainId", serde_json::json!([]))
         .await
         .context("eth_chainId")?;
-    relayer.eth_side.chain_id = u64::from_str_radix(
-        chain.as_str().unwrap_or("0x0").trim_start_matches("0x"),
-        16,
-    )?;
+    relayer.eth_side.chain_id =
+        u64::from_str_radix(chain.as_str().unwrap_or("0x0").trim_start_matches("0x"), 16)?;
     info!("Ethereum chain id {}", relayer.eth_side.chain_id);
     loop {
         if let Err(e) = relayer.scan().await {

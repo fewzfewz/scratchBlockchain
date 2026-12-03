@@ -34,7 +34,12 @@ pub(crate) struct AttestationPool {
 impl AttestationPool {
     /// Add a verified attestation; returns how many distinct relayers have
     /// now attested to exactly this lock.
-    pub(crate) fn add(&mut self, lock: EthLock, relayer: String, attestation: Attestation) -> usize {
+    pub(crate) fn add(
+        &mut self,
+        lock: EthLock,
+        relayer: String,
+        attestation: Attestation,
+    ) -> usize {
         let id = lock.message_id;
         if !self.locks.contains_key(&id) {
             if self.order.len() >= MAX_LOCKS {
@@ -115,8 +120,7 @@ pub(super) async fn add_attestation(
     if crate::bridge_mint::already_minted(chain_store, &bridge.address, lock.message_id) {
         return Ok((0, config, true));
     }
-    let relayer =
-        common::bridge::verify_attestation(&config, chain_id, &sub.attestation, &lock)?;
+    let relayer = common::bridge::verify_attestation(&config, chain_id, &sub.attestation, &lock)?;
     let count = pool
         .lock()
         .await

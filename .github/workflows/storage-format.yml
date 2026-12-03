@@ -1,0 +1,55 @@
+name: Storage format guard
+
+# Render nodes reset their chain data automatically when the genesis or the
+# storage format changes (node/src/data_dir.rs). A genesis change is detected
+# by its hash; a change to how state is encoded or hashed is only detected
+# if STORAGE_FORMAT is bumped. This job fails when files that define the
+# on-disk format change without that bump, so a deploy cannot leave nodes
+# running new code on old, incompatible data (a state-root fork).
+#
+# If the change really keeps existing data valid, put "[storage-compatible]"
+# in a commit message of the push / pull request.
+
+on:
+  pull_request:
+    branches: [main, feat/production-readiness]
+  push:
+    branches: [main, feat/production-readiness]
+
+jobs:
+  guard:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check STORAGE_FORMAT bump
+        env:
+          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+          HEAD: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          if [ -z "$BASE" ] || ! git cat-file -e "$BASE^{commit}" 2>/dev/null \
+             || [ "$BASE" = "0000000000000000000000000000000000000000" ]; then
+            echo "No base commit to compare with; skipping."
+            exit 0
+          fi
+          # Files whose changes can make existing chain data unusable.
+          FORMAT_FILES='^(storage/src/|node/src/(state_root|accounts|evm_store|staking|bridge_mint|governance_store|runtime_upgrade_store)\.rs|common/src/(types|consensus_types|bridge)\.rs|execution/src/evm\.rs)'
+          changed=$(git diff --name-only "$BASE" "$HEAD" | grep -E "$FORMAT_FILES" || true)
+          if [ -z "$changed" ]; then
+            echo "No storage-format files changed."
+            exit 0
+          fi
+          echo "Storage-format files changed:"; echo "$changed"
+          if git diff "$BASE" "$HEAD" -- node/src/data_dir.rs | grep -qE '^\+pub const STORAGE_FORMAT'; then
+            echo "STORAGE_FORMAT bumped: Render nodes will reset their chain data on deploy."
+            exit 0
+          fi
+          if git log --format=%B "$BASE..$HEAD" | grep -qF '[storage-compatible]'; then
+            echo "Marked [storage-compatible]: existing chain data stays valid."
+            exit 0
+          fi
+          echo "::error file=node/src/data_dir.rs::Storage-format files changed but STORAGE_FORMAT was not bumped. Bump it in node/src/data_dir.rs (nodes then reset their chain data), or add [storage-compatible] to a commit message if existing data stays valid."
+          exit 1

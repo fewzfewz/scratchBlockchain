@@ -331,8 +331,10 @@ mod additional_tests {
         sig[0] = 1;
         let key = VerifyingKey::from_bytes(&pk).unwrap();
         let s = Signature::from_bytes(&sig);
-        assert!(key.verify(b"any message", &s).is_ok(), "premise: lax verify accepts");
+        assert!(
+            key.verify(b"any message", &s).is_ok(),
+            "premise: lax verify accepts"
+        );
         assert!(verify_signature(&pk, b"any message", &sig).is_err());
     }
-
 }

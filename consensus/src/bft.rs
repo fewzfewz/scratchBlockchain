@@ -613,10 +613,12 @@ impl BftEngine {
             .map(|(round, _)| *round)
             .collect();
         rounds.sort_unstable();
-        rounds.into_iter().find_map(|round| match self.has_quorum(round, Step::Precommit) {
-            Some(Some(hash)) => Some((round, hash)),
-            _ => None,
-        })
+        rounds
+            .into_iter()
+            .find_map(|round| match self.has_quorum(round, Step::Precommit) {
+                Some(Some(hash)) => Some((round, hash)),
+                _ => None,
+            })
     }
 
     /// Finalize `hash` (decided in `round`) and move to the next height, or
@@ -1441,8 +1443,13 @@ mod tests {
         for i in others(me) {
             engine.handle_vote(vals[i].vote(1, 1, Step::Prevote, Some(b.hash())));
         }
-        let events =
-            engine.handle_proposal(proposal_with_valid_round(&vals[p], 1, 2, b.clone(), Some(1)));
+        let events = engine.handle_proposal(proposal_with_valid_round(
+            &vals[p],
+            1,
+            2,
+            b.clone(),
+            Some(1),
+        ));
         assert_eq!(prevoted(&events), Some(Some(b.hash())));
     }
 
@@ -1456,8 +1463,13 @@ mod tests {
         let mut engine = engine_for(&vals, &infos, me);
         let b = make_block(2);
         engine.start_round(2);
-        let events =
-            engine.handle_proposal(proposal_with_valid_round(&vals[p], 1, 2, b.clone(), Some(1)));
+        let events = engine.handle_proposal(proposal_with_valid_round(
+            &vals[p],
+            1,
+            2,
+            b.clone(),
+            Some(1),
+        ));
         assert_eq!(prevoted(&events), None, "no proof of lock yet");
         let mut all = Vec::new();
         for i in others(me) {
@@ -1479,8 +1491,7 @@ mod tests {
         for i in others(me) {
             engine.handle_vote(vals[i].vote(1, 0, Step::Prevote, Some(b.hash())));
         }
-        let events =
-            engine.handle_proposal(proposal_with_valid_round(&vals[p], 1, 2, b, Some(0)));
+        let events = engine.handle_proposal(proposal_with_valid_round(&vals[p], 1, 2, b, Some(0)));
         assert_eq!(prevoted(&events), Some(None));
     }
 
