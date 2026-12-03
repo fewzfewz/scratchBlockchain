@@ -358,8 +358,20 @@ pub struct GenesisAccount {
 pub struct GenesisValidator {
     pub address: Address, // [u8; 20]
     pub stake: u128,
+    /// Fraction in `[0, 1]` (0.1 = 10%). Stored on chain as a whole percent
+    /// via [`GenesisValidator::commission_percent`].
     pub commission_rate: f64,
     pub public_key: String,
+}
+
+impl GenesisValidator {
+    /// The commission as a whole percent, rounded (a plain `as u64` cast
+    /// truncated: 0.29 * 100 = 28.999… became 28). `None` if the rate is not
+    /// a finite number in `[0, 1]`.
+    pub fn commission_percent(&self) -> Option<u64> {
+        let r = self.commission_rate;
+        (r.is_finite() && (0.0..=1.0).contains(&r)).then(|| (r * 100.0).round() as u64)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -473,6 +485,23 @@ impl TransactionReceipt {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn commission_percent_rounds_and_validates() {
+        let v = |rate: f64| GenesisValidator {
+            address: [0u8; 20],
+            stake: 1,
+            commission_rate: rate,
+            public_key: String::new(),
+        };
+        assert_eq!(v(0.1).commission_percent(), Some(10));
+        assert_eq!(v(0.29).commission_percent(), Some(29)); // truncated to 28 before
+        assert_eq!(v(0.0).commission_percent(), Some(0));
+        assert_eq!(v(1.0).commission_percent(), Some(100));
+        assert_eq!(v(1.5).commission_percent(), None);
+        assert_eq!(v(-0.1).commission_percent(), None);
+        assert_eq!(v(f64::NAN).commission_percent(), None);
+    }
 
     #[test]
     fn header_hash_commits_to_fee_fields() {

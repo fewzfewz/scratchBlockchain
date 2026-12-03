@@ -17,6 +17,14 @@
 //!
 //! Progress (last scanned block, unminted locks) is kept in `--state-file`,
 //! so a restarted relayer resumes where it stopped.
+//!
+//! **Monitoring.** Every poll the relayer checks the bridge's backing: the
+//! NBL-side ETH minted and not yet burned must never exceed the ETH that
+//! `Bridge.sol` holds (`totalLocked(address(0))`). If it does, something
+//! minted without a lock (forged attestations, an Ethereum reorg past the
+//! confirmation depth); the relayer logs an error and stops attesting until
+//! the backing is restored. With `--metrics-port` it serves Prometheus
+//! metrics (last successful poll, backlog, backing) for alerting.
 
 use anyhow::{anyhow, bail, Context, Result};
 use clap::Parser;
@@ -25,8 +33,13 @@ use common::types::Transaction;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::time::Duration;
-use tracing::{debug, info, warn};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tracing::{debug, error, info, warn};
+
+/// `totalLocked(address)` selector: keccak256("totalLocked(address)")[..4].
+const TOTAL_LOCKED_SELECTOR: &str = "d8fb9337";
 
 #[derive(Parser, Debug)]
 #[command(version, about = "Standalone Ethereum → Nebula bridge relayer")]
@@ -67,6 +80,112 @@ struct Args {
     /// Poll interval.
     #[arg(long, env = "RELAYER_POLL_MS", default_value_t = 2000)]
     poll_ms: u64,
+    /// Serve Prometheus metrics on this port (all interfaces). Off if unset.
+    #[arg(long, env = "RELAYER_METRICS_PORT")]
+    metrics_port: Option<u16>,
+}
+
+/// What the relayer last observed, for `/metrics`.
+#[derive(Debug, Default, Clone)]
+struct Health {
+    /// Unix time of the last poll in which both chains answered.
+    last_success: u64,
+    eth_next_block: u64,
+    pending_locks: usize,
+    /// Unix time the oldest still-unminted lock was first seen (0: none).
+    oldest_pending_since: u64,
+    eth_total_locked: u128,
+    nebula_total_minted: u128,
+    /// `None` until both totals were read once.
+    backed: Option<bool>,
+}
+
+impl Health {
+    fn render(&self) -> String {
+        let now = unix_now();
+        let mut out = String::new();
+        let mut gauge = |name: &str, help: &str, value: String| {
+            out.push_str(&format!(
+                "# HELP {name} {help}\n# TYPE {name} gauge\n{name} {value}\n"
+            ));
+        };
+        gauge(
+            "relayer_last_success_timestamp_seconds",
+            "Unix time of the last poll in which Ethereum and Nebula both answered",
+            self.last_success.to_string(),
+        );
+        gauge(
+            "relayer_eth_next_block",
+            "Next Ethereum block to scan",
+            self.eth_next_block.to_string(),
+        );
+        gauge(
+            "relayer_pending_locks",
+            "Ethereum locks seen and not yet minted on Nebula",
+            self.pending_locks.to_string(),
+        );
+        gauge(
+            "relayer_oldest_pending_lock_age_seconds",
+            "Age of the oldest lock not yet minted (0 if none)",
+            if self.oldest_pending_since == 0 {
+                "0".into()
+            } else {
+                now.saturating_sub(self.oldest_pending_since).to_string()
+            },
+        );
+        gauge(
+            "bridge_eth_total_locked_wei",
+            "ETH held by Bridge.sol for Nebula",
+            self.eth_total_locked.to_string(),
+        );
+        gauge(
+            "bridge_nebula_total_minted_wei",
+            "Bridged ETH minted on Nebula and not yet burned",
+            self.nebula_total_minted.to_string(),
+        );
+        gauge(
+            "bridge_backing_ok",
+            "1 if Nebula's minted supply is covered by the ETH locked, 0 if not, -1 unknown",
+            match self.backed {
+                Some(true) => "1".into(),
+                Some(false) => "0".into(),
+                None => "-1".into(),
+            },
+        );
+        out
+    }
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Minimal HTTP server: every request gets the metrics.
+async fn serve_metrics(port: u16, health: Arc<Mutex<Health>>) -> Result<()> {
+    let listener = tokio::net::TcpListener::bind(("0.0.0.0", port)).await?;
+    info!("📈 Metrics on :{}/metrics", port);
+    loop {
+        let (mut socket, _) = listener.accept().await?;
+        let body = health.lock().map(|h| h.render()).unwrap_or_default();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 1024];
+            let _ = tokio::time::timeout(Duration::from_secs(2), socket.read(&mut buf)).await;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+        });
+    }
+}
+
+/// Whether minted-and-not-burned on Nebula is covered by the ETH locked.
+fn is_backed(eth_total_locked: u128, nebula_total_minted: u128) -> bool {
+    nebula_total_minted <= eth_total_locked
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -77,6 +196,9 @@ struct PendingLock {
     /// Polls since the lock reached the attestation threshold.
     #[serde(default)]
     ready_polls: u64,
+    /// Unix time this relayer first saw the lock (for the backlog alert).
+    #[serde(default)]
+    seen_at: u64,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -113,6 +235,7 @@ struct Relayer {
     /// The Ethereum chain and contract attestations are bound to.
     eth_side: EthBridgeId,
     state: State,
+    health: Arc<Mutex<Health>>,
 }
 
 impl PendingLock {
@@ -199,6 +322,7 @@ impl Relayer {
                                 recipient: format!("0x{}", hex::encode(lock.recipient)),
                                 amount: lock.amount.to_string(),
                                 ready_polls: 0,
+                                seen_at: unix_now(),
                             });
                     }
                     Ok(None) => {}
@@ -209,6 +333,58 @@ impl Relayer {
             self.state.save(&self.args.state_file)?;
         }
         Ok(())
+    }
+
+    /// Read both sides' totals and check the backing. `Ok(false)` means the
+    /// bridge is under-collateralized and nothing may be attested.
+    async fn check_backing(&mut self) -> Result<bool> {
+        let call = serde_json::json!([
+            { "to": self.args.bridge, "data": format!("0x{}{}", TOTAL_LOCKED_SELECTOR, "0".repeat(64)) },
+            "latest"
+        ]);
+        let locked = self.eth("eth_call", call).await?;
+        let locked = locked.as_str().unwrap_or("0x").trim_start_matches("0x");
+        // uint256; anything above u128 is more than enough backing.
+        let eth_total_locked =
+            if locked.len() > 32 && locked[..locked.len() - 32].bytes().any(|b| b != b'0') {
+                u128::MAX
+            } else {
+                u128::from_str_radix(&locked[locked.len().saturating_sub(32)..], 16).unwrap_or(0)
+            };
+        let status = self.nebula_get("/bridge/status").await?;
+        let nebula_total_minted: u128 = status["total_minted"]
+            .as_str()
+            .ok_or_else(|| anyhow!("/bridge/status has no total_minted"))?
+            .parse()?;
+        let backed = is_backed(eth_total_locked, nebula_total_minted);
+        if let Ok(mut h) = self.health.lock() {
+            h.eth_total_locked = eth_total_locked;
+            h.nebula_total_minted = nebula_total_minted;
+            h.backed = Some(backed);
+        }
+        if !backed {
+            error!(
+                "🚨 BRIDGE UNDER-COLLATERALIZED: Nebula has {} wei minted but Bridge.sol holds only {} wei. Not attesting until this is resolved.",
+                nebula_total_minted, eth_total_locked
+            );
+        }
+        Ok(backed)
+    }
+
+    fn update_health(&self) {
+        if let Ok(mut h) = self.health.lock() {
+            h.last_success = unix_now();
+            h.eth_next_block = self.state.next_block;
+            h.pending_locks = self.state.pending.len();
+            h.oldest_pending_since = self
+                .state
+                .pending
+                .values()
+                .map(|p| p.seen_at)
+                .filter(|t| *t > 0)
+                .min()
+                .unwrap_or(0);
+        }
     }
 
     /// Attest every pending lock and submit the ones that are ready.
@@ -456,7 +632,16 @@ async fn main() -> Result<()> {
             address,
         },
         state,
+        health: Arc::new(Mutex::new(Health::default())),
     };
+    if let Some(port) = relayer.args.metrics_port {
+        let health = relayer.health.clone();
+        tokio::spawn(async move {
+            if let Err(e) = serve_metrics(port, health).await {
+                error!("Metrics server stopped: {}", e);
+            }
+        });
+    }
     // Attestations are bound to the chain the RPC actually serves.
     let chain = relayer
         .eth("eth_chainId", serde_json::json!([]))
@@ -466,12 +651,59 @@ async fn main() -> Result<()> {
         u64::from_str_radix(chain.as_str().unwrap_or("0x0").trim_start_matches("0x"), 16)?;
     info!("Ethereum chain id {}", relayer.eth_side.chain_id);
     loop {
-        if let Err(e) = relayer.scan().await {
+        let scanned = relayer.scan().await;
+        if let Err(e) = &scanned {
             warn!("Ethereum scan failed: {}", e);
         }
-        if let Err(e) = relayer.process_pending().await {
-            warn!("Processing pending locks failed: {}", e);
+        match relayer.check_backing().await {
+            Ok(true) => match relayer.process_pending().await {
+                Ok(()) if scanned.is_ok() => relayer.update_health(),
+                Ok(()) => {}
+                Err(e) => warn!("Processing pending locks failed: {}", e),
+            },
+            Ok(false) => {} // logged; attesting is paused
+            Err(e) => warn!("Backing check failed: {}", e),
         }
         tokio::time::sleep(poll).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backing_requires_locked_to_cover_minted() {
+        assert!(is_backed(100, 100));
+        assert!(is_backed(100, 40)); // burned on Nebula, unlock still pending
+        assert!(!is_backed(99, 100));
+        assert!(is_backed(0, 0));
+    }
+
+    #[test]
+    fn metrics_render_backlog_and_backing() {
+        let h = Health {
+            last_success: 1,
+            pending_locks: 2,
+            oldest_pending_since: unix_now() - 120,
+            eth_total_locked: 5,
+            nebula_total_minted: 6,
+            backed: Some(false),
+            ..Health::default()
+        };
+        let out = h.render();
+        assert!(out.contains("relayer_pending_locks 2\n"));
+        assert!(out.contains("bridge_backing_ok 0\n"));
+        assert!(out.contains("bridge_nebula_total_minted_wei 6\n"));
+        let age: u64 = out
+            .lines()
+            .find_map(|l| l.strip_prefix("relayer_oldest_pending_lock_age_seconds "))
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!((120..130).contains(&age));
+        assert!(Health::default()
+            .render()
+            .contains("bridge_backing_ok -1\n"));
     }
 }

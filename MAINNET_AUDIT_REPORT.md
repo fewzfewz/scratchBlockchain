@@ -79,10 +79,8 @@ Receipts are keyed only by the transaction hash. `validate_block` does not rejec
   - Banned peers are disconnected and refused on connect.
   - Kademlia uses its own protocol, `/nebula/kad/1.0.0`, not the public IPFS DHT.
   - Votes signed by keys outside the validator set were already rejected (Phase A).
-- Still open:
-  - rejecting proposals from non-proposers at the gossip layer;
-  - rate-limiting consensus messages per validator key, not per relay;
-  - sentry-node documentation.
+- Done since: gossip relays a proposal only from the scheduled proposer of its (height, round), computed from the proposal's own parent and the stake table (`Ignore`, not `Reject`, so set-change races do not penalize relays). Consensus messages are rate-limited per validator key.
+- Still open: sentry-node documentation.
 
 ### H4 — Block sync is served on the consensus event loop · `node/src/main.rs:1553`
 `handle_block_request` reads and JSON-decodes up to 16 MB of blocks synchronously inside the same `select!` loop that drives BFT timeouts. Inbound requests are not rate-limited. `start_height + limit - 1` underflows when `limit = 0`. A peer that spams requests makes the validator miss rounds.
@@ -169,7 +167,7 @@ New nodes replay from genesis, and sync trusts whatever chain carries valid cert
   - If the trusted block doesn't extend the local chain, the local chain is a fork: the node stops with a fatal error (wipe and resync).
   - The node won't leave sync, and so won't vote, while below the highest checkpoint.
 - **Unbonding period:** `UNBONDING_BLOCKS` went from 100 blocks (about 5 minutes) to 201,600 (7 days at 3 s), which is also the maximum evidence age. Checkpoints must be newer than this.
-- **Still open:** state-sync snapshots. New nodes still replay from genesis.
+- **State sync (done; tested end to end):** a node with `state_sync.snapshot_interval` writes a snapshot every N blocks (flat state, reachable trie nodes, blocks H-1 and H, the certifying set) and serves it at `GET /snapshots`. A new node with `state_sync.enabled` and a trusted checkpoint T downloads the newest snapshot below T from untrusted servers (`node/src/state_sync.rs`). It checks every trie node's hash, the block link H-1 → H, that the certifying set matches H-1's `next_validators_hash` and signed H, and writes everything in one batch. Block H+1's header must then commit to the restored state root, otherwise the node stops with a "bad snapshot" error. Sync must still reach T's trusted hash before the node votes. Tested: restore at 710 and follow the chain; a snapshot with one changed state byte stops the node at block 821; no checkpoint means a refusal to start; restart after restore works. `nebula-rpc` serves snapshots every 1000 blocks.
 
 ---
 
@@ -237,7 +235,13 @@ New nodes replay from genesis, and sync trusts whatever chain carries valid cert
 - **Metrics:** added histograms `blockchain_block_apply_seconds`, `blockchain_block_produce_seconds` and `blockchain_block_commit_round` (rounds > 0 mean timeouts). `validator_stake_total` is now u128 and is no longer truncated. Still open: vote latency, rejection reasons by type, and tracing spans/OpenTelemetry.
 - **`common/src/merkle.rs`:** fixed rather than deleted (the legacy `StateStore` uses it). It now follows RFC 6962: leaf and node hashes are domain-separated, and an odd last node is promoted instead of duplicated (CVE-2012-2459). Proofs commit to `leaf_count`, and the verifier recomputes sibling sides itself. The unsound `MultiProof` was removed. Tests cover every size up to 17, duplicated-leaf collisions, and internal-node forgery.
 
-**Low status:** the yamux comment is fixed, the commented-out code in `crypto.rs` is gone, and the timeout poll is now 10 ms. Still open: `commission_rate: f64` (changing it changes the genesis format, so do it with the H10 format freeze), `lockedTokens`, the dead field `validator_address`, and docs that overclaim.
+**Low status:** the yamux comment is fixed, the commented-out code in `crypto.rs` is gone, and the timeout poll is now 10 ms. `commission_rate` is now rounded to a whole percent, not truncated (`0.29` became 28), and a genesis rate outside [0, 1] is rejected; the file format is unchanged, so existing genesis files give the same state. `lockedTokens` was already fixed (`totalLocked` decrements on unlock). Still open: the dead field `validator_address`, and docs that overclaim.
+
+**Bridge monitoring (done):** each relayer checks the backing on every poll: Nebula's `total_minted` must not exceed `Bridge.sol`'s `totalLocked(address(0))`, or it logs `BRIDGE UNDER-COLLATERALIZED` and stops attesting. With `RELAYER_METRICS_PORT` it serves Prometheus gauges for last successful poll, backlog age, both totals, and `bridge_backing_ok`. `monitoring/prometheus/alerts.yml` was rewritten: 9 of its 10 rules used metric names nothing exports. It now has node rules (stall, extra rounds, slow apply/produce, peers, mempool) and bridge rules (under-collateralized, relayer down/stuck, lock backlog).
+
+**Metrics (second batch):** `blockchain_proposal_validate_seconds`, `blockchain_block_interval_seconds` and `blockchain_proposals_rejected_total`. Still open: tracing spans / OpenTelemetry.
+
+**H4 note:** block-sync requests were already rate-limited per peer (`MessageType::BlockRequest`); the line above saying otherwise is stale.
 
 **Low**
 - `GenesisValidator.commission_rate: f64`. The doc comment says the transport is mplex, but it is yamux. 150 lines of commented-out code in `crypto.rs`. The timeout poll runs every 1 ms. `lockedTokens` is never decremented. `BlockProducer.validator_address` is dead code. The docs (`FEATURES*.md`, `CAPABILITIES.md`) claim more than the code delivers.

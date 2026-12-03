@@ -91,6 +91,36 @@ docker run -d --name nebula-node --restart unless-stopped \
 
 A full node is done here.
 
+### Faster: start from a snapshot (state sync)
+
+Replaying from genesis gets slower as the chain grows. Instead, a new node
+can download a snapshot of the state from a node that serves them (the
+public RPC node takes one every 1000 blocks) and sync only the blocks after
+it. Add to the `docker run` command:
+
+```bash
+  -e NODE_STATE_SYNC_ENABLED=true \
+  -e NODE_STATE_SYNC_RPC_SERVERS=https://nebula-rpc.onrender.com \
+  -e NODE_NETWORK_TRUSTED_CHECKPOINTS="<height>:0x<block hash>" \
+```
+
+- The checkpoint is required. Take the **latest** block's height and hash
+  from a source you trust (the explorer, or `curl <your trusted RPC>/block/latest`).
+  The node uses the newest snapshot below it.
+- The snapshot server is not trusted. The node checks the snapshot's trie and
+  validator set, then checks that the next block's header commits to exactly
+  that state, and does not leave sync until it has reached the checkpoint's
+  trusted hash. A tampered snapshot stops the node with "the state-sync
+  snapshot at height … is not the chain's state": wipe the volume and use
+  another server.
+- Only an empty data volume is restored; later restarts continue normally.
+- The node holds no blocks older than the snapshot, so it cannot serve them
+  to others (it is like a pruned node).
+
+To serve snapshots from your own node, set
+`NODE_STATE_SYNC_SNAPSHOT_INTERVAL=1000` (better on a non-validator node: the
+snapshot is read between blocks).
+
 ## 5. Become a validator
 
 1. Wait until the node has synced to the current height (compare with the
@@ -115,4 +145,6 @@ Unbonded stake is returned after 7 days.
 | No `Connection established` | Seed hostname wrong, or outbound HTTPS blocked |
 | `cannot be used: data is for genesis …` | Wrong `--genesis`, or an old data volume: remove the volume (`docker volume rm nebula-data`) |
 | `upgrade required at height …` | Pull the image for the network's current version |
+| `state sync needs a trusted checkpoint …` | Set `NODE_NETWORK_TRUSTED_CHECKPOINTS` to a recent `height:0xhash` |
+| `no snapshot below the trusted checkpoint` | The server has no snapshot yet (first one at block 1000), or the checkpoint is older than all of them |
 | Registered but never proposes | Node not running with the registered key, or not synced |

@@ -53,6 +53,7 @@ const SECONDS_BUCKETS: &[f64] = &[
     0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0,
 ];
 const ROUND_BUCKETS: &[f64] = &[0.0, 1.0, 2.0, 3.0, 5.0, 10.0];
+const INTERVAL_BUCKETS: &[f64] = &[1.0, 2.0, 3.0, 4.0, 6.0, 10.0, 20.0, 60.0];
 
 /// Blockchain metrics for monitoring and observability
 #[derive(Clone)]
@@ -93,6 +94,14 @@ pub struct Metrics {
     /// Consensus round in which each block was committed (0 = first try;
     /// higher means timeouts, e.g. offline proposers).
     pub block_commit_round: Arc<Histogram>,
+    /// Time to validate a received proposal (execution included).
+    pub proposal_validate_seconds: Arc<Histogram>,
+    /// Proposals this node refused to vote for.
+    pub proposals_rejected: Arc<AtomicU64>,
+    /// Time between consecutive finalized blocks applied by this node.
+    pub block_interval_seconds: Arc<Histogram>,
+    /// When the previous block was applied, for `block_interval_seconds`.
+    last_applied: Arc<Mutex<Option<std::time::Instant>>>,
 }
 
 impl Metrics {
@@ -115,6 +124,10 @@ impl Metrics {
             block_apply_seconds: Arc::new(Histogram::new(SECONDS_BUCKETS)),
             block_produce_seconds: Arc::new(Histogram::new(SECONDS_BUCKETS)),
             block_commit_round: Arc::new(Histogram::new(ROUND_BUCKETS)),
+            proposal_validate_seconds: Arc::new(Histogram::new(SECONDS_BUCKETS)),
+            proposals_rejected: Arc::new(AtomicU64::new(0)),
+            block_interval_seconds: Arc::new(Histogram::new(INTERVAL_BUCKETS)),
+            last_applied: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -153,6 +166,19 @@ impl Metrics {
 
     pub fn update_finalized_height(&self, height: u64) {
         self.finalized_height.store(height, Ordering::Relaxed);
+    }
+
+    /// Record a finalized block applied now: feeds `block_interval_seconds`.
+    /// Intervals across a sync burst are tiny and those across a restart
+    /// are skipped (the first block after start has no predecessor).
+    pub fn record_block_interval(&self) {
+        if let Ok(mut last) = self.last_applied.lock() {
+            let now = std::time::Instant::now();
+            if let Some(prev) = last.replace(now) {
+                self.block_interval_seconds
+                    .observe(now.duration_since(prev).as_secs_f64());
+            }
+        }
     }
 
     pub fn update_validator_set(&self, count: usize, stake_total: u128) {
@@ -305,6 +331,23 @@ impl Metrics {
             "blockchain_block_commit_round",
             "Consensus round in which each block was committed",
         );
+        self.proposal_validate_seconds.export(
+            &mut output,
+            "blockchain_proposal_validate_seconds",
+            "Time to validate a received proposal",
+        );
+        self.block_interval_seconds.export(
+            &mut output,
+            "blockchain_block_interval_seconds",
+            "Time between consecutive finalized blocks on this node",
+        );
+        output.push_str(
+            "# HELP blockchain_proposals_rejected_total Proposals this node refused to vote for\n# TYPE blockchain_proposals_rejected_total counter\n",
+        );
+        output.push_str(&format!(
+            "blockchain_proposals_rejected_total {}\n",
+            self.proposals_rejected.load(Ordering::Relaxed)
+        ));
 
         output
     }

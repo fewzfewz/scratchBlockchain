@@ -1,9 +1,11 @@
-# Alert rules for Modular Blockchain
+# Alert rules for Nebula nodes and the bridge relayers.
+# Metric names are the ones node/src/metrics.rs and relayer/src/main.rs
+# actually export (the earlier chain_* names came from an unused crate and
+# could never fire).
 groups:
-  - name: blockchain_alerts
+  - name: nebula_node
     interval: 30s
     rules:
-      # Validator alerts
       - alert: ValidatorDown
         expr: up{role="validator"} == 0
         for: 2m
@@ -11,89 +13,99 @@ groups:
           severity: critical
         annotations:
           summary: "Validator {{ $labels.instance }} is down"
-          description: "Validator has been down for more than 2 minutes"
-      
-      - alert: HighMissedBlocks
-        expr: rate(chain_missed_blocks_total[5m]) > 0.1
-        for: 5m
-        labels:
-          severity: warning
-        annotations:
-          summary: "High missed block rate on {{ $labels.instance }}"
-          description: "Validator is missing blocks at rate {{ $value }}"
-      
-      # Consensus alerts
-      - alert: SlowConsensus
-        expr: chain_consensus_time_seconds > 10
-        for: 5m
-        labels:
-          severity: warning
-        annotations:
-          summary: "Slow consensus on {{ $labels.instance }}"
-          description: "Consensus taking {{ $value }}s (threshold: 10s)"
-      
+
       - alert: ConsensusStalled
-        expr: rate(chain_blocks_produced_total[5m]) == 0
-        for: 2m
+        expr: increase(blockchain_finalized_height[2m]) == 0
+        for: 1m
         labels:
           severity: critical
         annotations:
-          summary: "Consensus stalled on {{ $labels.instance }}"
-          description: "No blocks produced in last 5 minutes"
-      
-      # Network alerts
+          summary: "No block finalized on {{ $labels.instance }} for 3 minutes"
+
+      - alert: ConsensusRoundsHigh
+        # Blocks committed after round 0 mean proposer timeouts (offline or
+        # slow proposers).
+        expr: |
+          1 - (
+            rate(blockchain_block_commit_round_bucket{le="0"}[10m])
+            / rate(blockchain_block_commit_round_count[10m])
+          ) > 0.3
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Over 30% of blocks need extra rounds on {{ $labels.instance }}"
+
+      - alert: SlowBlockApply
+        expr: |
+          histogram_quantile(0.95, rate(blockchain_block_apply_seconds_bucket[10m])) > 1
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "p95 block apply time above 1 s on {{ $labels.instance }}"
+
+      - alert: SlowBlockProduce
+        expr: |
+          histogram_quantile(0.95, rate(blockchain_block_produce_seconds_bucket[10m])) > 1
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "p95 block build time above 1 s on {{ $labels.instance }}"
+
       - alert: LowPeerCount
-        expr: chain_peer_count < 3
+        expr: blockchain_peer_count < 3
         for: 5m
         labels:
           severity: warning
         annotations:
-          summary: "Low peer count on {{ $labels.instance }}"
-          description: "Only {{ $value }} peers connected (minimum: 3)"
-      
-      - alert: HighNetworkLatency
-        expr: chain_network_latency_seconds > 1
+          summary: "{{ $labels.instance }} has only {{ $value }} peers"
+
+      - alert: MempoolSaturated
+        expr: blockchain_mempool_size > 8000
         for: 5m
         labels:
           severity: warning
         annotations:
-          summary: "High network latency on {{ $labels.instance }}"
-          description: "Network latency is {{ $value }}s"
-      
-      # Storage alerts
-      - alert: HighDiskUsage
-        expr: (chain_state_size_bytes / 1e9) > 80
-        for: 10m
+          summary: "Mempool on {{ $labels.instance }} is near its 10,000 limit"
+
+  - name: nebula_bridge
+    interval: 30s
+    rules:
+      - alert: BridgeUnderCollateralized
+        # Nebula's minted supply exceeds the ETH Bridge.sol holds: something
+        # minted without a lock. Relayers stop attesting on their own.
+        expr: bridge_backing_ok == 0
+        for: 0m
         labels:
-          severity: warning
+          severity: critical
         annotations:
-          summary: "High disk usage on {{ $labels.instance }}"
-          description: "State size is {{ $value }}GB"
-      
-      - alert: SlowDatabaseWrites
-        expr: chain_db_write_seconds > 0.1
+          summary: "Bridge under-collateralized: Nebula minted > ETH locked"
+          description: "Pause Bridge.sol (guardian) and investigate mints."
+
+      - alert: RelayerDown
+        expr: up{role="relayer"} == 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Relayer {{ $labels.instance }} is not reachable"
+
+      - alert: RelayerStuck
+        expr: time() - relayer_last_success_timestamp_seconds > 300
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Relayer {{ $labels.instance }} has not completed a poll in 5 minutes"
+          description: "Ethereum RPC or Nebula RPC unreachable, or attesting is paused."
+
+      - alert: BridgeLockBacklog
+        expr: relayer_oldest_pending_lock_age_seconds > 900
         for: 5m
         labels:
           severity: warning
         annotations:
-          summary: "Slow database writes on {{ $labels.instance }}"
-          description: "DB writes taking {{ $value }}s"
-      
-      # Transaction alerts
-      - alert: HighPendingTransactions
-        expr: chain_transactions_pending > 10000
-        for: 5m
-        labels:
-          severity: warning
-        annotations:
-          summary: "High pending transaction count on {{ $labels.instance }}"
-          description: "{{ $value }} transactions pending"
-      
-      - alert: LowTransactionRate
-        expr: rate(chain_transactions_total[5m]) < 1
-        for: 10m
-        labels:
-          severity: info
-        annotations:
-          summary: "Low transaction rate on {{ $labels.instance }}"
-          description: "Transaction rate is {{ $value }}/s"
+          summary: "An ETH lock has waited over 15 minutes to be minted"
+          description: "Fewer than threshold relayers are attesting, or mints fail."

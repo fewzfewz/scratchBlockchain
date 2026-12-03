@@ -414,6 +414,48 @@ impl PatriciaTrie {
         Ok(deleted)
     }
 
+    /// Encoded nodes reachable from the current root (a node's key is the
+    /// SHA-256 of its encoding), for state-sync snapshots.
+    pub fn export_reachable(&self) -> Result<Vec<Vec<u8>>, Box<dyn Error>> {
+        let mut reachable = HashSet::new();
+        self.collect_reachable(self.root_hash(), &mut reachable)?;
+        let mut nodes = Vec::with_capacity(reachable.len());
+        for hash in reachable {
+            nodes.push(self.get_node(hash)?.encode());
+        }
+        Ok(nodes)
+    }
+
+    /// Check that `nodes` (keyed by the hash of their encoding) contain the
+    /// complete trie under `root`: every node reachable from it is present,
+    /// decodes, and hashes to its key. Returns the keys reachable, so a
+    /// caller can drop anything extra.
+    pub fn verify_node_set(
+        root: NodeHash,
+        nodes: &HashMap<NodeHash, Vec<u8>>,
+    ) -> Result<HashSet<NodeHash>, String> {
+        let mut seen = HashSet::new();
+        let mut stack = vec![root];
+        while let Some(hash) = stack.pop() {
+            if hash == EMPTY_TRIE_HASH || !seen.insert(hash) {
+                continue;
+            }
+            let bytes = nodes
+                .get(&hash)
+                .ok_or_else(|| format!("trie node {} missing", hex::encode(hash)))?;
+            let actual: NodeHash = Sha256::digest(bytes).into();
+            if actual != hash {
+                return Err(format!("trie node {} has wrong content", hex::encode(hash)));
+            }
+            match TrieNode::decode(bytes).map_err(|e| e.to_string())? {
+                TrieNode::Empty | TrieNode::Leaf { .. } => {}
+                TrieNode::Extension { child, .. } => stack.push(child),
+                TrieNode::Branch { children, .. } => stack.extend(children.into_iter().flatten()),
+            }
+        }
+        Ok(seen)
+    }
+
     fn collect_reachable(
         &self,
         hash: NodeHash,
@@ -846,6 +888,46 @@ impl PatriciaTrie {
 mod tests {
     use super::*;
     use crate::db::MemDb;
+
+    #[test]
+    fn exported_nodes_verify_and_tampering_is_caught() {
+        let mut trie = PatriciaTrie::new(Arc::new(MemDb::new())).unwrap();
+        for i in 0..40u8 {
+            trie.insert(&[i, i.wrapping_mul(7)], &[i; 3]).unwrap();
+        }
+        trie.insert(b"validators", b"[]").unwrap();
+        let root = trie.root_hash();
+        let nodes: HashMap<NodeHash, Vec<u8>> = trie
+            .export_reachable()
+            .unwrap()
+            .into_iter()
+            .map(|b| (Sha256::digest(&b).into(), b))
+            .collect();
+        let reachable = PatriciaTrie::verify_node_set(root, &nodes).unwrap();
+        assert_eq!(reachable.len(), nodes.len());
+
+        // A missing node.
+        let mut missing = nodes.clone();
+        let some = *missing.keys().find(|h| **h != root).unwrap();
+        missing.remove(&some);
+        assert!(PatriciaTrie::verify_node_set(root, &missing).is_err());
+
+        // A node whose content does not match its key.
+        let mut tampered = nodes.clone();
+        tampered.get_mut(&root).unwrap().push(b' ');
+        assert!(PatriciaTrie::verify_node_set(root, &tampered).is_err());
+
+        // A restored copy reads the same values.
+        let db: Arc<dyn KeyValueStore> = Arc::new(MemDb::new());
+        for (hash, bytes) in &nodes {
+            db.put(ColumnFamily::Trie, hash, bytes).unwrap();
+        }
+        db.put(ColumnFamily::Trie, b"root", &root).unwrap();
+        let restored = PatriciaTrie::new(db).unwrap();
+        assert_eq!(restored.root_hash(), root);
+        assert_eq!(restored.get(&[5, 35]).unwrap(), Some(vec![5; 3]));
+        assert_eq!(restored.get(b"validators").unwrap(), Some(b"[]".to_vec()));
+    }
 
     #[test]
     fn test_nibble_conversion() {

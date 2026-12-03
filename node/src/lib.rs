@@ -15,5 +15,6 @@ pub mod runtime_upgrade;
 pub mod runtime_upgrade_store;
 pub mod staking;
 pub mod state_root;
+pub mod state_sync;
 pub mod test_utils;
 pub mod tx_pool;

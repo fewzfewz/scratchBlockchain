@@ -325,6 +325,8 @@ struct Node {
     receipt_store: Arc<ReceiptStore>,
     state_trie: Arc<Mutex<PatriciaTrie>>,
     chain_id: u64,
+    /// SHA-256 of the genesis file (data-dir manifest), named in snapshots.
+    genesis_hash: String,
     max_gas_per_block: u64,
     /// Set when our state diverged from a finalized block; the node stops.
     fatal_error: Option<String>,
@@ -437,6 +439,33 @@ impl Node {
         // ================================================================
         // 3. Load Genesis if needed
         // ================================================================
+        if chain_store.get_latest_height()?.is_none() && config.state_sync.enabled {
+            // State sync: start from a checked snapshot instead of genesis.
+            let below = config.network.checkpoints()?.highest().ok_or(
+                "state sync needs a trusted checkpoint newer than the snapshot \
+                 (network.trusted_checkpoints / NODE_NETWORK_TRUSTED_CHECKPOINTS), \
+                 e.g. the latest block from an explorer you trust",
+            )?;
+            // Commit certificates are checked against chain-bound votes.
+            common::consensus_types::set_consensus_chain_id(manifest.chain_id)?;
+            let restore = node::state_sync::fetch(
+                &config.state_sync.rpc_servers,
+                manifest.chain_id,
+                &manifest.genesis_hash,
+                below,
+            )
+            .await?;
+            chain_store.inner().write_batch(restore.batch)?;
+            chain_store.flush()?;
+            state_trie.lock().await.reload_root()?;
+            info!(
+                "📸 Restored state at height {} (block 0x{}, state root 0x{}); syncing to the checkpoint at {}",
+                restore.height,
+                hex::encode(restore.tip_hash),
+                hex::encode(restore.state_root),
+                below
+            );
+        }
         if chain_store.get_latest_height()?.is_none() {
             info!("📦 Initializing genesis state...");
             let genesis_content = fs::read_to_string(&genesis_path)?;
@@ -452,6 +481,16 @@ impl Node {
                 node::accounts::store(&chain_store, &account.address, account.balance, 0)?;
             }
 
+            for v in &genesis_config.validators {
+                if v.commission_percent().is_none() {
+                    return Err(format!(
+                        "genesis validator 0x{}: commission_rate {} is not in [0, 1]",
+                        hex::encode(v.address),
+                        v.commission_rate
+                    )
+                    .into());
+                }
+            }
             // Initialize genesis validators in state trie (for /validators RPC)
             let validator_infos: Vec<serde_json::Value> = genesis_config
                 .validators
@@ -461,7 +500,7 @@ impl Node {
                         "address": format!("0x{}", hex::encode(v.address)),
                         "public_key": v.public_key,
                         "stake": v.stake.to_string(),
-                        "commission_rate": (v.commission_rate * 100.0) as u64,
+                        "commission_rate": v.commission_percent().unwrap_or(0),
                         "is_active": true,
                         "blocks_produced": 0u64,
                         "blocks_missed": 0u64,
@@ -763,6 +802,7 @@ impl Node {
             config.api.rate_limit,
             chain_id,
         )
+        .with_snapshots(node::data_dir::snapshots_path(Path::new(data_dir)))
         .with_security(node::rpc::RpcSecurity {
             dev_mode: config.api.dev_mode,
             admin_token: config.api.admin_token.clone(),
@@ -867,6 +907,7 @@ impl Node {
             receipt_store,
             state_trie,
             chain_id,
+            genesis_hash: manifest.genesis_hash.clone(),
             max_gas_per_block,
             fatal_error: None,
             checkpoints,
@@ -1249,6 +1290,9 @@ impl Node {
                                 ),
                                 Err(e) => Err(e),
                             };
+                            self.metrics
+                                .proposal_validate_seconds
+                                .observe(validate_started.elapsed().as_secs_f64());
                             if !proposal.block.extrinsics.is_empty() {
                                 info!(
                                     "⏱️ Validated proposal ({} txs) in {} ms",
@@ -1261,6 +1305,9 @@ impl Node {
                             }
                             if let Err(e) = checked {
                                 // Not voting for it: we prevote nil on timeout.
+                                self.metrics
+                                    .proposals_rejected
+                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                 warn!(
                                     "Rejecting proposal at height {} round {}: {}",
                                     proposal.height, proposal.round, e
@@ -1480,6 +1527,23 @@ impl Node {
             .get_state_root()?
             .ok_or("No committed state root")?;
         if block.header.state_root != expected {
+            if node::state_sync::restored_at(&self.chain_store)
+                == Some(block.header.slot.saturating_sub(1))
+            {
+                // The first block on top of a restored snapshot commits to a
+                // different state: the snapshot was bad. Retrying cannot help.
+                let reason = format!(
+                    "the state-sync snapshot at height {} is not the chain's state \
+                     (block {} commits to {}, the snapshot to {}). Wipe the data \
+                     directory and restart, with other state_sync.rpc_servers.",
+                    block.header.slot - 1,
+                    block.header.slot,
+                    hex::encode(block.header.state_root),
+                    hex::encode(expected)
+                );
+                self.fatal_error = Some(reason.clone());
+                return Err(reason.into());
+            }
             return Err(format!(
                 "state root mismatch at slot {}: block commits to {}, ours is {}",
                 block.header.slot,
@@ -1522,6 +1586,7 @@ impl Node {
             self.state_trie.lock().await.reload_root()?;
             return Err(e);
         }
+        self.maybe_snapshot(block.header.slot).await;
         // This block may have activated an upgrade: an old binary stops here,
         // at the same height on every node, before executing the next block.
         if let Err(e) =
@@ -1554,6 +1619,7 @@ impl Node {
         if let Some(cert) = &block.commit {
             self.metrics.block_commit_round.observe(cert.round as f64);
         }
+        self.metrics.record_block_interval();
         self.stats.record_block(block.extrinsics.len());
         Ok(receipts)
     }
@@ -1696,6 +1762,46 @@ impl Node {
             Ok(_) => {}
             Err(e) => warn!("State pruning failed: {}", e),
         }
+    }
+
+    /// Every `state_sync.snapshot_interval` blocks, write a snapshot of the
+    /// state just committed. Runs between blocks, so the state is consistent;
+    /// the file is written off the consensus loop. Failures are logged only:
+    /// snapshots are a service to other nodes, not part of consensus.
+    async fn maybe_snapshot(&self, height: u64) {
+        let interval = self.config.state_sync.snapshot_interval;
+        if interval == 0 || height == 0 || !height.is_multiple_of(interval) {
+            return;
+        }
+        let started = Instant::now();
+        let snapshot = {
+            let trie = self.state_trie.lock().await;
+            node::state_sync::create(
+                &self.chain_store,
+                &trie,
+                height,
+                self.chain_id,
+                &self.genesis_hash,
+            )
+        };
+        let bytes = match snapshot {
+            Ok(s) => s.encode(),
+            Err(e) => {
+                warn!("📸 Snapshot at {} failed: {}", height, e);
+                return;
+            }
+        };
+        let dir = node::data_dir::snapshots_path(Path::new(&self.config.storage.data_dir));
+        let read_ms = started.elapsed().as_millis();
+        tokio::task::spawn_blocking(move || match node::state_sync::save(&dir, height, &bytes) {
+            Ok(()) => info!(
+                "📸 Snapshot at height {} ({} KB, read in {} ms)",
+                height,
+                bytes.len() / 1000,
+                read_ms
+            ),
+            Err(e) => warn!("📸 Saving snapshot at {} failed: {}", height, e),
+        });
     }
 
     /// Hash of the block currently at our chain tip.
@@ -2108,14 +2214,16 @@ impl Node {
         if validators.is_empty() {
             return Ok(());
         }
-        // Gossip relays consensus messages only from these keys.
-        let keys: Vec<Vec<u8>> = validators
+        // Gossip relays consensus messages only from these keys, and
+        // proposals only from the scheduled proposer (same set and stakes as
+        // the engine, so both compute the same schedule).
+        let keyed: Vec<(Vec<u8>, u128)> = validators
             .iter()
             .filter(|v| !v.slashed)
-            .map(|v| v.public_key.clone())
+            .map(|v| (v.public_key.clone(), v.stake))
             .collect();
         self.network_cmd_sender
-            .send(NetworkCommand::SetValidatorSet(keys))
+            .send(NetworkCommand::SetValidatorSet(keyed))
             .await?;
         let mut engine = self.bft_engine.lock().await;
         let mut incoming: Vec<(Vec<u8>, u128)> = validators
@@ -2286,7 +2394,7 @@ use warp::Filter;
 /// The latest committed block (the local genesis placeholder on a new chain).
 /// Node-local (outside the state root) record of the validator set that
 /// certified the tip block.
-const CERT_SET_KEY: &[u8] = b"local:consensus:cert_set";
+use node::state_sync::CERT_SET_KEY;
 
 fn latest_block(chain_store: &ChainStore) -> Result<Block, Box<dyn std::error::Error>> {
     match chain_store.get_latest_height()? {

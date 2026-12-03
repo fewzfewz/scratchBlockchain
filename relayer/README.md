@@ -38,10 +38,25 @@ RPC node — can mint on its own: consensus checks every attestation.
 | `ETH_START_BLOCK` | `0` | First block when there is no saved state (use the bridge's deployment block) |
 | `RELAYER_STATE_FILE` | `relayer-state.json` | Progress file |
 | `RELAYER_POLL_MS` | `2000` | Poll interval |
+| `RELAYER_METRICS_PORT` | unset | Serve Prometheus metrics on this port |
 
 ```bash
 cargo run --release -p nebula-relayer -- --help
 ```
+
+## Monitoring
+
+Every poll the relayer compares Nebula's bridged supply (`total_minted` from
+`/bridge/status`: minted and not yet burned) with the ETH `Bridge.sol` holds
+(`totalLocked(address(0))`). If Nebula has more, something minted without a
+lock: the relayer logs `BRIDGE UNDER-COLLATERALIZED` and stops attesting
+until the backing is restored.
+
+With `RELAYER_METRICS_PORT` set it serves `relayer_last_success_timestamp_seconds`,
+`relayer_pending_locks`, `relayer_oldest_pending_lock_age_seconds`,
+`bridge_eth_total_locked_wei`, `bridge_nebula_total_minted_wei` and
+`bridge_backing_ok`. Alert rules: `monitoring/prometheus/alerts.yml`
+(`nebula_bridge` group).
 
 ## Local devnet
 
@@ -55,4 +70,4 @@ uses `ETH_CONFIRMATIONS=1`.
 
 Nebula → Ethereum unlocks are relayed by `interop/scripts/eth-relayer-daemon.js`
 (it holds several relayer keys in one process). Relayer-set changes need a
-new genesis.
+a passed `parameter_change` governance proposal (`bridge_config`).

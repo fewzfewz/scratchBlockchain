@@ -194,8 +194,9 @@ pub enum NetworkCommand {
     /// Replace the set of validator public keys whose votes and proposals
     /// may be relayed. Consensus gossip signed by any other key is rejected
     /// before it is forwarded, so throwaway keys cannot flood the mesh with
-    /// validly signed but meaningless votes.
-    SetValidatorSet(Vec<Vec<u8>>),
+    /// validly signed but meaningless votes. Stakes let gossip check that a
+    /// proposal comes from the round's scheduled proposer.
+    SetValidatorSet(Vec<(Vec<u8>, u128)>),
 }
 
 // ============================================================================
@@ -273,7 +274,8 @@ pub struct NetworkService {
     /// Validator public keys allowed to sign relayed consensus messages.
     /// Empty until the node sends `SetValidatorSet` (then nothing is
     /// filtered, so a node still starting up does not drop consensus).
-    validator_keys: HashSet<Vec<u8>>,
+    /// Value: the validator's stake, for the proposer schedule.
+    validator_keys: HashMap<Vec<u8>, u128>,
 
     /// Inbound connection caps per IP / subnet, and the IP each counted
     /// inbound connection was charged to.
@@ -464,7 +466,7 @@ impl NetworkService {
             shutting_down: false,
             bytes_rx: 0,
             bytes_tx: 0,
-            validator_keys: HashSet::new(),
+            validator_keys: HashMap::new(),
             ip_limits: ip_limits::IpLimits::default(),
             inbound_ips: HashMap::new(),
         };
@@ -893,6 +895,18 @@ impl NetworkService {
                             debug!("Dropping consensus message from a non-validator key");
                             return Reject;
                         }
+                        if let ConsensusMessage::Proposal(proposal) = &msg {
+                            if !self.is_scheduled_proposer(proposal) {
+                                // Could be an honest race with a validator-set
+                                // change: not forwarded, but the relay is not
+                                // blamed (Ignore, not Reject).
+                                debug!(
+                                    "Dropping proposal for {}/{} from a validator that is not its proposer",
+                                    proposal.height, proposal.round
+                                );
+                                return Ignore;
+                            }
+                        }
                         if let Err(e) = validate::consensus_message(&msg) {
                             warn!("Rejecting consensus message from {}: {}", source, e);
                             self.penalize(source, 20);
@@ -947,7 +961,30 @@ impl NetworkService {
             ConsensusMessage::Vote(vote) => &vote.voter,
             ConsensusMessage::Proposal(proposal) => &proposal.proposer,
         };
-        self.validator_keys.contains(signer)
+        self.validator_keys.contains_key(signer)
+    }
+
+    /// Whether a proposal is signed by the scheduled proposer of its
+    /// (height, round), on top of the parent its block names. Everything else
+    /// is useless to consensus (the engine ignores it), so it is not relayed.
+    /// A validator could name a fake parent to pass this check, but then
+    /// every honest engine rejects the block, and it still spends that
+    /// validator's own message budget.
+    fn is_scheduled_proposer(&self, proposal: &common::consensus_types::Proposal) -> bool {
+        if self.validator_keys.is_empty() {
+            return true;
+        }
+        let set = self
+            .validator_keys
+            .iter()
+            .map(|(key, stake)| (key.as_slice(), *stake));
+        common::consensus_types::select_proposer(
+            set,
+            &proposal.block.header.parent_hash,
+            proposal.height,
+            proposal.round,
+        )
+        .is_some_and(|expected| expected == proposal.proposer)
     }
 
     /// Handle network commands from the node
@@ -1017,8 +1054,8 @@ impl NetworkService {
                 let _ = reply.send(peers);
             }
 
-            NetworkCommand::SetValidatorSet(keys) => {
-                self.validator_keys = keys.into_iter().collect();
+            NetworkCommand::SetValidatorSet(validators) => {
+                self.validator_keys = validators.into_iter().collect();
             }
 
             NetworkCommand::SavePeers => {

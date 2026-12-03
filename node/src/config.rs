@@ -48,6 +48,32 @@ pub struct NodeConfig {
     /// Security configuration (rate limits, max sizes)
     #[serde(default)]
     pub security: SecurityConfig,
+
+    /// Snapshots: serving them, and starting a new node from one.
+    #[serde(default)]
+    pub state_sync: StateSyncConfig,
+}
+
+/// State sync (see `node::state_sync`).
+#[derive(Debug, Deserialize, Serialize, Clone, Default)]
+pub struct StateSyncConfig {
+    /// Start an empty node from a snapshot instead of replaying from
+    /// genesis. Needs `rpc_servers` and a trusted checkpoint newer than the
+    /// snapshot. Env: `NODE_STATE_SYNC_ENABLED`.
+    #[serde(default)]
+    pub enabled: bool,
+
+    /// RPC base URLs to download snapshots from (untrusted; every snapshot
+    /// is checked). Env: `NODE_STATE_SYNC_RPC_SERVERS` (comma-separated).
+    #[serde(default)]
+    pub rpc_servers: Vec<String>,
+
+    /// Write a snapshot every this many blocks and serve it on the RPC
+    /// (0 = off). Snapshots are taken on the consensus loop: on a large
+    /// state, enable it on RPC / seed nodes rather than validators.
+    /// Env: `NODE_STATE_SYNC_SNAPSHOT_INTERVAL`.
+    #[serde(default)]
+    pub snapshot_interval: u64,
 }
 
 impl NetworkConfig {
@@ -455,6 +481,21 @@ impl NodeConfig {
     /// Environment variables use the pattern: NODE_{SECTION}_{FIELD}
     /// Example: NODE_NETWORK_P2P_PORT=1234 overrides network.p2p_port
     fn apply_env_overrides(&mut self) {
+        if let Ok(val) = env::var("NODE_STATE_SYNC_ENABLED") {
+            self.state_sync.enabled = matches!(val.trim(), "1" | "true" | "yes");
+        }
+        if let Ok(val) = env::var("NODE_STATE_SYNC_RPC_SERVERS") {
+            self.state_sync.rpc_servers = val
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+        }
+        if let Ok(val) = env::var("NODE_STATE_SYNC_SNAPSHOT_INTERVAL") {
+            // A typo must not silently turn snapshots off.
+            self.state_sync.snapshot_interval = val.trim().parse().unwrap_or(u64::MAX);
+        }
+
         // Network overrides
         if let Ok(val) = env::var("NODE_NETWORK_P2P_PORT") {
             if let Ok(port) = val.parse() {
@@ -547,6 +588,12 @@ impl NodeConfig {
             anyhow::bail!("Invalid P2P port: {}", self.network.p2p_port);
         }
 
+        if self.state_sync.enabled && self.state_sync.rpc_servers.is_empty() {
+            anyhow::bail!("state_sync.enabled needs state_sync.rpc_servers");
+        }
+        if self.state_sync.snapshot_interval == u64::MAX {
+            anyhow::bail!("Invalid NODE_STATE_SYNC_SNAPSHOT_INTERVAL");
+        }
         if self.network.max_peers == 0 || self.network.max_peers > 10_000 {
             anyhow::bail!("network.max_peers must be between 1 and 10000");
         }
@@ -647,6 +694,7 @@ impl NodeConfig {
                 dos_protection_enabled: true,
                 max_gas_per_block: 30_000_000,
             },
+            state_sync: StateSyncConfig::default(),
         }
     }
 }

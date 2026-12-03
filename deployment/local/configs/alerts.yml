@@ -48,3 +48,38 @@ groups:
           severity: warning
         annotations:
           summary: "High block latency on {{ $labels.job }}"
+
+      - alert: ConsensusRoundsHigh
+        expr: |
+          1 - (
+            rate(blockchain_block_commit_round_bucket{le="0"}[10m])
+            / rate(blockchain_block_commit_round_count[10m])
+          ) > 0.3
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Over 30% of blocks need extra rounds on {{ $labels.job }}"
+
+      - alert: SlowBlockApply
+        expr: histogram_quantile(0.95, rate(blockchain_block_apply_seconds_bucket[10m])) > 1
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "p95 block apply time above 1 s on {{ $labels.job }}"
+
+      - alert: BridgeUnderCollateralized
+        expr: bridge_backing_ok == 0
+        labels:
+          severity: critical
+        annotations:
+          summary: "Bridge under-collateralized: Nebula minted > ETH locked"
+
+      - alert: RelayerStuck
+        expr: time() - relayer_last_success_timestamp_seconds > 300
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Relayer {{ $labels.job }} has not completed a poll in 5 minutes"

@@ -118,6 +118,10 @@ services:
         value: "true"
       - key: NODE_VALIDATOR_ENABLED
         value: "false"
+      # Serve state-sync snapshots (GET /snapshots) so new nodes need not
+      # replay from genesis. Every 1000 blocks (~50 min), last two kept.
+      - key: NODE_STATE_SYNC_SNAPSHOT_INTERVAL
+        value: "1000"
       - key: NODE_API_DEV_MODE
         value: "true"
       - key: NODE_API_ADMIN_TOKEN

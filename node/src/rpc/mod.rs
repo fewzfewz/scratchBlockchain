@@ -61,6 +61,8 @@ pub struct RpcServer {
     rate_limit: u32,
     chain_id: u64,
     security: RpcSecurity,
+    /// Where state-sync snapshots are stored (served if set).
+    snapshot_dir: Option<std::path::PathBuf>,
 }
 
 impl RpcServer {
@@ -85,7 +87,15 @@ impl RpcServer {
             rate_limit,
             chain_id,
             security: RpcSecurity::default(),
+            snapshot_dir: None,
         }
+    }
+
+    /// Serve the state-sync snapshots in `dir` (`GET /snapshots`,
+    /// `GET /snapshots/<height>`).
+    pub fn with_snapshots(mut self, dir: std::path::PathBuf) -> Self {
+        self.snapshot_dir = Some(dir);
+        self
     }
 
     /// Set dev-mode / admin-token / CORS policy. Defaults to the locked-down
@@ -598,6 +608,53 @@ impl RpcServer {
                 attestations::handle_get_attestations(id, state_trie, chain_store, pool)
             });
 
+        // GET /snapshots — state-sync snapshots this node serves
+        // GET /snapshots/<height> — one snapshot (checked by the downloader)
+        let snapshot_dir = self.snapshot_dir.clone();
+        let snapshot_list = warp::path!("snapshots")
+            .and(with_rate_limit.clone())
+            .and(warp::get())
+            .and(warp::any().map({
+                let dir = snapshot_dir.clone();
+                move || dir.clone()
+            }))
+            .map(|_, dir: Option<std::path::PathBuf>| {
+                let listed: Vec<serde_json::Value> = dir
+                    .map(|d| crate::state_sync::list(&d))
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|(height, size)| serde_json::json!({ "height": height, "size": size }))
+                    .collect();
+                warp::reply::json(&listed)
+            });
+        let snapshot_get = warp::path!("snapshots" / u64)
+            .and(with_rate_limit.clone())
+            .and(warp::get())
+            .and(warp::any().map(move || snapshot_dir.clone()))
+            .and_then(
+                |height: u64, _, dir: Option<std::path::PathBuf>| async move {
+                    let bytes = match dir {
+                        Some(d) => {
+                            tokio::task::spawn_blocking(move || crate::state_sync::read(&d, height))
+                                .await
+                                .ok()
+                                .flatten()
+                        }
+                        None => None,
+                    };
+                    Ok::<_, Infallible>(match bytes {
+                        Some(bytes) => warp::http::Response::builder()
+                            .header("content-type", "application/octet-stream")
+                            .body(bytes)
+                            .unwrap_or_default(),
+                        None => warp::http::Response::builder()
+                            .status(404)
+                            .body(b"no such snapshot".to_vec())
+                            .unwrap_or_default(),
+                    })
+                },
+            );
+
         // ====================================================================
         // Combine Routes with CORS
         // ====================================================================
@@ -644,6 +701,8 @@ impl RpcServer {
             .or(health)
             .or(connect_peer)
             .or(peers)
+            .or(snapshot_list)
+            .or(snapshot_get)
             .recover(handle_rejection);
 
         let cors = build_cors(&self.security.cors_origins, self.security.dev_mode);

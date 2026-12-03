@@ -71,6 +71,11 @@ pub fn db_path(data_dir: &Path) -> PathBuf {
     data_dir.join(DB_DIR)
 }
 
+/// Where this node keeps the state-sync snapshots it serves.
+pub fn snapshots_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("snapshots")
+}
+
 /// RocksDB files of a format-1 database stored directly in `data_dir`.
 fn legacy_db_files(data_dir: &Path) -> Vec<PathBuf> {
     let Ok(entries) = fs::read_dir(data_dir) else {
@@ -150,6 +155,12 @@ pub fn reset(data_dir: &Path) -> Result<(), String> {
     let db = db_path(data_dir);
     if db.exists() {
         fs::remove_dir_all(&db).map_err(|e| format!("removing {}: {}", db.display(), e))?;
+    }
+    // State-sync snapshots belong to the chain being wiped.
+    let snapshots = snapshots_path(data_dir);
+    if snapshots.exists() {
+        fs::remove_dir_all(&snapshots)
+            .map_err(|e| format!("removing {}: {}", snapshots.display(), e))?;
     }
     let extra = CHAIN_FILES
         .iter()
