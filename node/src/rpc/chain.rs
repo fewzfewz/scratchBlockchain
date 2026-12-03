@@ -85,7 +85,7 @@ pub(super) async fn handle_get_block_by_height(
             match chain_store.get_block(&hash) {
                 Ok(Some(encoded)) => {
                     let val: serde_json::Value =
-                        serde_json::from_slice(&encoded).unwrap_or(serde_json::Value::Null);
+                        storage::block_json(&encoded).unwrap_or(serde_json::Value::Null);
                     Ok(warp::reply::json(&BlockResponse {
                         block: Some(val),
                         error: None,
@@ -133,7 +133,7 @@ pub(super) async fn handle_get_block_by_hash(
     match chain_store.get_block(&hash_bytes) {
         Ok(Some(encoded)) => {
             let val: serde_json::Value =
-                serde_json::from_slice(&encoded).unwrap_or(serde_json::Value::Null);
+                storage::block_json(&encoded).unwrap_or(serde_json::Value::Null);
             Ok(warp::reply::json(&BlockResponse {
                 block: Some(val),
                 error: None,
@@ -289,7 +289,7 @@ pub(super) async fn handle_txs_for_address(
                 .get_block_by_height(*height)
                 .ok()
                 .flatten()
-                .and_then(|b| serde_json::from_slice::<Block>(&b).ok())
+                .and_then(|b| storage::decode_block(&b).ok())
             else {
                 continue; // pruned
             };
@@ -401,7 +401,7 @@ pub(super) async fn handle_block_latest(
             match chain_store.get_block(&hash) {
                 Ok(Some(encoded)) => {
                     let val: serde_json::Value =
-                        serde_json::from_slice(&encoded).unwrap_or(serde_json::Value::Null);
+                        storage::block_json(&encoded).unwrap_or(serde_json::Value::Null);
                     Ok(warp::reply::json(&BlockResponse {
                         block: Some(val),
                         error: None,

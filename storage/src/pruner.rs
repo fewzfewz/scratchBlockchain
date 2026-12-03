@@ -6,7 +6,6 @@
 //! - `minimal` — keep last 256 blocks
 
 use crate::db::{ChainStore, ColumnFamily, WriteBatch};
-use common::types::Block;
 use serde::{Deserialize, Serialize};
 use std::error::Error;
 use tracing::{debug, info};
@@ -120,7 +119,7 @@ impl ChainStore {
             };
 
             if let Some(encoded) = self.get_block(&hash)? {
-                if let Ok(block) = serde_json::from_slice::<Block>(&encoded) {
+                if let Ok(block) = crate::decode_block(&encoded) {
                     for tx in &block.extrinsics {
                         let tx_hash = tx.hash();
                         batch.delete(ColumnFamily::Receipts, tx_hash.as_slice());
@@ -181,7 +180,7 @@ mod tests {
         for height in 0..count {
             let block = Block::new(Header::new([height as u8; 32], height), vec![]);
             let hash = block.hash();
-            let encoded = serde_json::to_vec(&block).unwrap();
+            let encoded = crate::encode_block(&block).unwrap();
             store
                 .commit_block(height, &hash, &encoded, vec![], vec![])
                 .unwrap();

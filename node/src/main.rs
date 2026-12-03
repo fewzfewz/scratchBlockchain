@@ -239,7 +239,7 @@ fn read_blocks_for_sync(
         if bytes > network::protocol::MAX_MESSAGE_BYTES / 2 && !blocks.is_empty() {
             break;
         }
-        if let Ok(block) = serde_json::from_slice::<Block>(&data) {
+        if let Ok(block) = storage::decode_block(&data) {
             blocks.push(block);
         }
     }
@@ -514,7 +514,7 @@ impl Node {
             // Store genesis block
             let genesis_block = Block::genesis();
             let block_hash = genesis_block.hash();
-            let block_data = serde_json::to_vec(&genesis_block)?;
+            let block_data = storage::encode_block(&genesis_block)?;
             chain_store.put_block(&block_hash, &block_data)?;
             chain_store.put_block_height(0, &block_hash)?;
             chain_store.set_latest_height(0)?;
@@ -644,7 +644,7 @@ impl Node {
         // The proposer schedule is seeded by the tip this height builds on.
         {
             let tip_hash = match chain_store.get_block_by_height(chain_tip)? {
-                Some(data) => serde_json::from_slice::<Block>(&data)?.hash(),
+                Some(data) => storage::decode_block(&data)?.hash(),
                 None => Block::genesis().hash(),
             };
             engine.set_parent_hash(tip_hash);
@@ -829,7 +829,7 @@ impl Node {
             else {
                 return Ok(None);
             };
-            serde_json::from_slice::<Block>(&data)
+            storage::decode_block(&data)
                 .map(|b| Some(b.hash()))
                 .map_err(|e| format!("stored block {} is unreadable: {}", height, e))
         })?;
@@ -1678,7 +1678,7 @@ impl Node {
     fn current_tip_hash(&self) -> Result<[u8; 32], Box<dyn std::error::Error>> {
         match self.chain_store.get_latest_height()? {
             Some(height) => match self.chain_store.get_block_by_height(height)? {
-                Some(data) => Ok(serde_json::from_slice::<Block>(&data)?.hash()),
+                Some(data) => Ok(storage::decode_block(&data)?.hash()),
                 None => Ok(Block::genesis().hash()),
             },
             None => Ok(Block::genesis().hash()),
@@ -2270,7 +2270,7 @@ fn latest_block(chain_store: &ChainStore) -> Result<Block, Box<dyn std::error::E
             let data = chain_store
                 .get_block_by_height(height)?
                 .ok_or_else(|| format!("Block not found at height {}", height))?;
-            Ok(serde_json::from_slice(&data)?)
+            Ok(storage::decode_block(&data)?)
         }
         None => Ok(Block::genesis()),
     }

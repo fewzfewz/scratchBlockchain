@@ -848,6 +848,22 @@ impl ChainStore {
         self.inner.put(ColumnFamily::Blocks, hash, encoded)
     }
 
+    /// Store an encoded block (see [`encode_block`]).
+    pub fn put_block_typed(&self, block: &common::types::Block) -> Result<(), Box<dyn Error>> {
+        self.put_block(&block.hash(), &encode_block(block)?)
+    }
+
+    /// The block at `height`, decoded.
+    pub fn load_block_by_height(
+        &self,
+        height: u64,
+    ) -> Result<Option<common::types::Block>, Box<dyn Error>> {
+        match self.get_block_by_height(height)? {
+            Some(bytes) => Ok(Some(decode_block(&bytes)?)),
+            None => Ok(None),
+        }
+    }
+
     /// Retrieve a block by its hash
     pub fn get_block(&self, hash: &[u8; 32]) -> Result<Option<Vec<u8>>, Box<dyn Error>> {
         self.inner.get(ColumnFamily::Blocks, hash)
@@ -1052,9 +1068,58 @@ impl ChainStore {
 // Tests
 // ============================================================================
 
+/// On-disk block encoding: MessagePack with named fields, the same as the
+/// peer-to-peer wire (`common::wire`). It was JSON: ~60% larger and slower
+/// to decode, and every synced block was re-encoded between the two. Block and transaction hashes are computed over fixed byte
+/// layouts, never over this encoding. Changing it is a storage-format change
+/// (`node::data_dir::STORAGE_FORMAT`).
+pub fn encode_block(block: &common::types::Block) -> Result<Vec<u8>, String> {
+    common::wire::encode(block)
+}
+
+pub fn decode_block(bytes: &[u8]) -> Result<common::types::Block, String> {
+    common::wire::decode(bytes)
+}
+
+/// A stored block as JSON (the RPC representation).
+pub fn block_json(bytes: &[u8]) -> Result<serde_json::Value, String> {
+    serde_json::to_value(decode_block(bytes)?).map_err(|e| e.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn block_codec_roundtrips_and_beats_json() {
+        use common::types::{Block, Header, Transaction};
+        let txs = (0..20u64)
+            .map(|i| {
+                let mut tx = Transaction::simple_transfer([1; 20], [2; 20], 1_000 + i, i, 1);
+                tx.signature = vec![7; 64];
+                tx
+            })
+            .collect();
+        let block = Block::new(Header::new([3; 32], 9), txs);
+        let bytes = encode_block(&block).unwrap();
+        assert_eq!(decode_block(&bytes).unwrap(), block);
+        let json = serde_json::to_vec(&block).unwrap();
+        // ~38% smaller for transfers (byte vectors encode as integer arrays
+        // in both formats, so the gain is mostly field framing and numbers).
+        assert!(
+            bytes.len() * 4 < json.len() * 3,
+            "{} vs {} bytes",
+            bytes.len(),
+            json.len()
+        );
+        // The RPC view is the same JSON as before.
+        assert_eq!(
+            block_json(&bytes).unwrap(),
+            serde_json::to_value(&block).unwrap()
+        );
+        // A JSON (format 2) block is not silently misread.
+        assert!(decode_block(&json).is_err());
+    }
 
     #[test]
     fn test_memdb_put_get_delete() {

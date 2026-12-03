@@ -531,7 +531,7 @@ impl BlockExecutor {
         let block_hash = block.hash();
         let block_height = block.header.slot;
         let block_encoded =
-            serde_json::to_vec(block).map_err(|e| format!("Failed to encode block: {}", e))?;
+            storage::encode_block(block).map_err(|e| format!("Failed to encode block: {}", e))?;
 
         // Per-address transaction index (node-local, outside the state root):
         // `/txs/<address>` reads it instead of scanning recent blocks.
@@ -578,7 +578,7 @@ impl BlockExecutor {
                     .chain_store
                     .get_block_by_height(height)?
                     .ok_or_else(|| format!("Block not found at height {}", height))?;
-                Ok(serde_json::from_slice(&data)?)
+                Ok(storage::decode_block(&data)?)
             }
             None => Ok(Block::genesis()),
         }

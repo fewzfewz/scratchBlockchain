@@ -10,8 +10,8 @@ use std::error::Error;
 use std::sync::Arc;
 
 pub use db::{
-    ChainStore, ColumnFamily, DbError, DbMetrics, KeyValueStore, KvIter, MemDb, WriteBatch,
-    STATE_ROOT_KEY,
+    block_json, decode_block, encode_block, ChainStore, ColumnFamily, DbError, DbMetrics,
+    KeyValueStore, KvIter, MemDb, WriteBatch, STATE_ROOT_KEY,
 };
 pub use pruner::{PruneConfig, PruneStats};
 pub use staged::StagedStore;

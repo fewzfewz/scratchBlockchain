@@ -14,7 +14,7 @@ pub(super) async fn handle_gas_price(
                 let mut hash = [0u8; 32];
                 hash.copy_from_slice(&hash_bytes);
                 if let Ok(Some(encoded)) = chain_store.get_block(&hash) {
-                    if let Ok(block_val) = serde_json::from_slice::<serde_json::Value>(&encoded) {
+                    if let Ok(block_val) = storage::block_json(&encoded) {
                         let base_fee_val = block_val
                             .get("header")
                             .and_then(|h| h.get("base_fee"))
@@ -113,7 +113,7 @@ pub(super) async fn handle_estimate_gas(
             let mut hash = [0u8; 32];
             hash.copy_from_slice(&hash_bytes);
             if let Ok(Some(encoded)) = chain_store.get_block(&hash) {
-                if let Ok(block_val) = serde_json::from_slice::<serde_json::Value>(&encoded) {
+                if let Ok(block_val) = storage::block_json(&encoded) {
                     block_val
                         .get("header")
                         .and_then(|h| h.get("base_fee"))
@@ -231,7 +231,7 @@ pub(super) async fn handle_fee_history(
                 let mut hash = [0u8; 32];
                 hash.copy_from_slice(&hash_bytes);
                 if let Ok(Some(encoded)) = chain_store.get_block(&hash) {
-                    if let Ok(block_val) = serde_json::from_slice::<serde_json::Value>(&encoded) {
+                    if let Ok(block_val) = storage::block_json(&encoded) {
                         let base_fee = block_val
                             .get("header")
                             .and_then(|h| h.get("base_fee"))

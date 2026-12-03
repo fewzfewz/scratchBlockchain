@@ -30,7 +30,8 @@ use std::path::{Path, PathBuf};
 /// 1. RocksDB directly in `data_dir` (no manifest).
 /// 2. `chaindb/` subdirectory; zero EVM storage slots deleted; strict
 ///    signatures; trusted checkpoints.
-pub const STORAGE_FORMAT: u32 = 2;
+/// 3. Blocks stored as MessagePack (`storage::encode_block`), not JSON.
+pub const STORAGE_FORMAT: u32 = 3;
 
 pub const DB_DIR: &str = "chaindb";
 pub const MANIFEST: &str = "chain_manifest.json";

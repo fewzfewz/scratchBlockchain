@@ -224,6 +224,13 @@ New nodes replay from genesis, and sync trusts whatever chain carries valid cert
 - **Tests:** the multi-node simulations pass, plus `schedule_depends_on_parent_hash`.
 - **Remaining bias:** the previous proposer can grind its block hash to bias the next pick slightly. A VRF or threshold randomness beacon would remove this.
 
+**Medium status, block encoding (done; tests pass):**
+- **Stored blocks:** encoded as MessagePack (`storage::encode_block`/`decode_block`), the same encoding as the P2P wire, which already used it. They take about 38% less space than JSON.
+- **Hashes:** block and transaction hashes use fixed byte layouts, so the encoding was never a hashing or canonicalization hazard.
+- **RPC:** output is the same JSON as before.
+- **Migration:** `STORAGE_FORMAT` is now 3, so nodes running with `NODE_STORAGE_RESET_ON_INCOMPATIBLE` reset automatically on deploy.
+- **Receipts:** still stored as JSON (low volume).
+
 **Low**
 - `GenesisValidator.commission_rate: f64`. The doc comment says the transport is mplex, but it is yamux. 150 lines of commented-out code in `crypto.rs`. The timeout poll runs every 1 ms. `lockedTokens` is never decremented. `BlockProducer.validator_address` is dead code. The docs (`FEATURES*.md`, `CAPABILITIES.md`) claim more than the code delivers.
 
