@@ -203,6 +203,14 @@ New nodes replay from genesis, and sync trusts whatever chain carries valid cert
   - With `NODE_STORAGE_RESET_ON_INCOMPATIBLE=true`, set on the Render devnet services only, the node instead deletes the chain data and BFT state and starts from the new genesis. Keys are kept.
   - The new CI job `storage-format.yml` fails if files that define the on-disk format change without a `STORAGE_FORMAT` bump.
 
+**Medium status, mempool (done; tests pass):**
+- **Indexes:** the pool is indexed by hash, by (sender, nonce), by priority and by age. Adding, evicting and expiring are O(log n); a full pool used to drain and rebuild the heap on every insert.
+- **Duplicates:** detected by transaction hash, no longer by signature.
+- **Replace-by-fee:** one transaction per (sender, nonce). A replacement must raise both the fee cap and the tip by at least 10%.
+- **Full pool:** a new transaction must outbid the cheapest pooled one; it used to always evict, even for a cheaper newcomer. The evicted transaction takes its sender's later nonces with it.
+- **Expiry:** transactions leave the pool after `tx_ttl`, 3h by default.
+- **Block selection:** blocks take the highest effective tip at the block's base fee, `min(tip, max_fee − base_fee)`. A transaction that cannot pay the base fee stops that sender's queue.
+
 **Low**
 - `GenesisValidator.commission_rate: f64`. The doc comment says the transport is mplex, but it is yamux. 150 lines of commented-out code in `crypto.rs`. The timeout poll runs every 1 ms. `lockedTokens` is never decremented. `BlockProducer.validator_address` is dead code. The docs (`FEATURES*.md`, `CAPABILITIES.md`) claim more than the code delivers.
 

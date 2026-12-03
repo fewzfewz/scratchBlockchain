@@ -666,12 +666,6 @@ impl BlockProducer {
         let parent = self.block_executor.latest_block()?;
         info!("Producing block at slot {}", slot);
 
-        // Step 1: Get transactions from pool (AA bundles + MEV-ready + regular)
-        let transactions = self
-            .tx_pool
-            .get_transactions_for_block(self.config.max_transactions_per_block);
-        info!("Tx pool: {} transactions available", transactions.len());
-
         // The base fee is fixed by the parent; a tx that cannot pay it (or
         // breaks another fee rule) would make the block invalid.
         let base_fee = execution::gas::calculate_next_base_fee(
@@ -679,6 +673,13 @@ impl BlockProducer {
             self.config.max_gas_per_block,
             parent.header.base_fee,
         );
+
+        // Step 1: Get transactions from pool (AA bundles + MEV-ready +
+        // regular), ordered by what they pay at this base fee.
+        let transactions = self
+            .tx_pool
+            .get_transactions_for_block(self.config.max_transactions_per_block, base_fee);
+        info!("Tx pool: {} transactions available", transactions.len());
 
         // Step 2: Calculate gas limits and filter transactions
         let mut total_gas_used = 0u64;

@@ -7,21 +7,23 @@
 //! - Per-sender transaction limits
 //! - Efficient removal of included transactions
 //!
-//! ## Design Decisions
-//! - Uses `BinaryHeap` for O(log n) priority ordering
-//! - Validates transactions before adding to pool
-//! - Maintains sender->nonce mapping for replay protection
-//! - Evicts lowest-fee transactions when at capacity
+//! ## Design
+//! - Indexed by hash, by (sender, nonce), by priority and by age: adding,
+//!   evicting and expiring are O(log n).
+//! - Deduplicated by transaction hash; one transaction per (sender, nonce),
+//!   replaceable by fee.
+//! - A full pool admits a transaction only if it outbids the cheapest.
+//! - Blocks take the highest effective tip at the block's base fee.
 
 pub mod mev_protection;
 
 use anyhow::{anyhow, Result};
 use common::types::Transaction;
 use parking_lot::Mutex;
-use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap, HashSet};
-use std::sync::Arc;
-use tracing::{debug, info, warn};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap};
+use std::time::{Duration, Instant};
+use tracing::{debug, info};
 
 /// Mempool configuration
 #[derive(Debug, Clone)]
@@ -43,6 +45,9 @@ pub struct MempoolConfig {
     /// pool forever (and, at the head of the fee order, used to stop block
     /// production) without ever paying a fee.
     pub max_gas_per_tx: u64,
+
+    /// How long a transaction may wait in the pool before it is dropped.
+    pub tx_ttl: Duration,
 }
 
 /// Smallest `gas_limit` accepted: the intrinsic cost of any transaction.
@@ -56,110 +61,154 @@ impl Default for MempoolConfig {
             min_fee_per_gas: 1_000_000_000, // 1 Gwei
             chain_id: Some(1),
             max_gas_per_tx: 30_000_000,
+            tx_ttl: Duration::from_secs(3 * 60 * 60),
         }
     }
 }
 
-/// Wrapper struct for priority queue ordering
-/// Implements Ord so highest fee transactions come first
+/// Priority used for eviction: what the transaction pays per gas above the
+/// base fee at best (`min(tip, max_fee)`), independent of the base fee.
+fn eviction_priority(tx: &Transaction) -> u64 {
+    tx.max_priority_fee_per_gas.min(tx.max_fee_per_gas)
+}
+
+/// Effective tip at `base_fee`, or `None` if the fee cap cannot pay it.
+fn effective_tip(tx: &Transaction, base_fee: u64) -> Option<u64> {
+    tx.effective_gas_price(base_fee)
+        .map(|price| price.saturating_sub(base_fee))
+}
+
+/// `new >= old × (100 + REPLACE_BUMP_PERCENT) / 100`, rounded up.
+fn bumped_enough(new: u64, old: u64) -> bool {
+    let min = (old as u128 * (100 + REPLACE_BUMP_PERCENT) as u128).div_ceil(100);
+    new as u128 >= min
+}
+
+/// A replacement (same sender and nonce) must raise both fees by this much,
+/// so resubmitting the same nonce cannot be used to churn the pool for free.
+pub const REPLACE_BUMP_PERCENT: u64 = 10;
+
+type TxHash = [u8; 32];
+
 #[derive(Debug, Clone)]
-struct PrioritizedTransaction {
+struct Entry {
     tx: Transaction,
-    /// Cached fee for sorting (max_priority_fee_per_gas)
-    fee: u64,
-    /// Timestamp when added (for FIFO tie-breaking)
-    timestamp: u64,
+    /// Insertion order: FIFO tie-break, and the age index.
+    seq: u64,
+    added: Instant,
 }
 
-impl PartialEq for PrioritizedTransaction {
-    fn eq(&self, other: &Self) -> bool {
-        self.tx.signature == other.tx.signature
+/// The pool's indexes, all under one lock. Every operation is O(log n)
+/// in the pool size, except block selection (O(n log n)).
+#[derive(Default)]
+struct Pool {
+    by_hash: HashMap<TxHash, Entry>,
+    /// sender -> nonce -> hash: one transaction per (sender, nonce).
+    by_sender: HashMap<[u8; 20], BTreeMap<u64, TxHash>>,
+    /// (eviction priority, newest first, hash): `first()` is evicted next.
+    by_priority: BTreeSet<(u64, Reverse<u64>, TxHash)>,
+    /// seq -> hash, oldest first: expiry.
+    by_age: BTreeMap<u64, TxHash>,
+    /// Next nonce per sender, learned from finalized blocks.
+    next_nonce: HashMap<[u8; 20], u64>,
+    seq: u64,
+}
+
+impl Pool {
+    fn insert(&mut self, tx: Transaction, hash: TxHash, now: Instant) {
+        let seq = self.seq;
+        self.seq += 1;
+        self.by_sender
+            .entry(tx.sender)
+            .or_default()
+            .insert(tx.nonce, hash);
+        self.by_priority
+            .insert((eviction_priority(&tx), Reverse(seq), hash));
+        self.by_age.insert(seq, hash);
+        self.by_hash.insert(
+            hash,
+            Entry {
+                tx,
+                seq,
+                added: now,
+            },
+        );
     }
-}
 
-impl Eq for PrioritizedTransaction {}
-
-impl PartialOrd for PrioritizedTransaction {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for PrioritizedTransaction {
-    /// Order by: fee (descending), then timestamp (ascending for fairness)
-    fn cmp(&self, other: &Self) -> Ordering {
-        // Higher fee first
-        match self.fee.cmp(&other.fee) {
-            Ordering::Equal => {
-                // Older transactions first (FIFO for same fee)
-                other.timestamp.cmp(&self.timestamp)
+    fn remove(&mut self, hash: &TxHash) -> Option<Entry> {
+        let entry = self.by_hash.remove(hash)?;
+        let tx = &entry.tx;
+        if let Some(nonces) = self.by_sender.get_mut(&tx.sender) {
+            nonces.remove(&tx.nonce);
+            if nonces.is_empty() {
+                self.by_sender.remove(&tx.sender);
+                self.next_nonce.remove(&tx.sender);
             }
-            other => other,
         }
+        self.by_priority
+            .remove(&(eviction_priority(tx), Reverse(entry.seq), *hash));
+        self.by_age.remove(&entry.seq);
+        Some(entry)
+    }
+
+    /// Remove `hash` and the sender's higher nonces, which can no longer
+    /// execute (they would wait on the gap forever).
+    fn remove_with_successors(&mut self, hash: &TxHash) -> usize {
+        let Some(entry) = self.remove(hash) else {
+            return 0;
+        };
+        let later: Vec<TxHash> = self
+            .by_sender
+            .get(&entry.tx.sender)
+            .map(|n| n.range(entry.tx.nonce..).map(|(_, h)| *h).collect())
+            .unwrap_or_default();
+        1 + later.iter().filter(|h| self.remove(h).is_some()).count()
+    }
+
+    fn prune_expired(&mut self, now: Instant, ttl: Duration) -> usize {
+        let mut removed = 0;
+        while let Some((&seq, &hash)) = self.by_age.first_key_value() {
+            match self.by_hash.get(&hash) {
+                Some(e) if now.saturating_duration_since(e.added) < ttl => break,
+                Some(_) => {
+                    self.remove(&hash);
+                    removed += 1;
+                }
+                // Not reachable (indexes change together); never loop on it.
+                None => {
+                    self.by_age.remove(&seq);
+                }
+            }
+        }
+        removed
     }
 }
 
-/// Per-sender `(pending tx count, next expected nonce)`.
-type SenderState = HashMap<[u8; 20], (usize, u64)>;
-
-/// Transaction pool for holding pending transactions
+/// Transaction pool for holding pending transactions.
 pub struct Mempool {
-    /// Priority queue of transactions (highest fee first)
-    /// Using BinaryHeap for O(log n) insertion and extraction
-    transactions: Arc<Mutex<BinaryHeap<PrioritizedTransaction>>>,
-
-    /// Quick lookup to check if transaction exists (by signature)
-    seen_txs: Arc<Mutex<HashSet<Vec<u8>>>>,
-
-    /// Track transaction count and next nonce per sender
-    /// Key: sender address, Value: (count, next_expected_nonce)
-    sender_state: Arc<Mutex<SenderState>>,
-
-    /// Configuration
+    pool: Mutex<Pool>,
     config: MempoolConfig,
-
-    /// Time counter for FIFO ordering (increments on each add)
-    /// Using atomic u64 instead of system time for deterministic ordering
-    timestamp_counter: Arc<Mutex<u64>>,
 }
 
 impl Mempool {
     /// Create a new mempool with the given configuration
     pub fn new(config: MempoolConfig) -> Self {
         Self {
-            transactions: Arc::new(Mutex::new(BinaryHeap::new())),
-            seen_txs: Arc::new(Mutex::new(HashSet::new())),
-            sender_state: Arc::new(Mutex::new(HashMap::new())),
+            pool: Mutex::new(Pool::default()),
             config,
-            timestamp_counter: Arc::new(Mutex::new(0)),
         }
     }
 
-    /// Validate a transaction before adding to mempool
-    ///
-    /// Checks:
-    /// 1. Signature is valid and matches sender
-    /// 2. Nonce is correct (monotonic, no gaps)
-    /// 3. Chain ID matches (prevents replay attacks)
-    /// 4. Minimum fee requirement
-    /// 5. Not already in mempool
-    /// 6. Sender hasn't exceeded transaction limit
+    /// Stateless checks: signature, chain ID, gas bounds and fee rules.
     fn validate_transaction(&self, tx: &Transaction) -> Result<()> {
-        // Check 1: Signature must be valid
-        if tx.signature.is_empty() {
-            return Err(anyhow!("Transaction signature is empty"));
-        }
-
-        // Verify signature length (ed25519 = 64 bytes)
         if tx.signature.len() != 64 {
             return Err(anyhow!("Invalid signature length: {}", tx.signature.len()));
         }
-
-        // Check 2: Signature is valid, binds `public_key` to `sender`, and
-        // (when configured) covers the expected chain ID.
+        // The signature is valid, binds `public_key` to `sender`, and (when
+        // configured) covers the expected chain ID.
         self.verify_signer(tx)?;
 
-        // Check 3: Gas limit must fit in a block and cover intrinsic gas
+        // The gas limit must fit in a block and cover intrinsic gas.
         if tx.gas_limit < MIN_TX_GAS || tx.gas_limit > self.config.max_gas_per_tx {
             return Err(anyhow!(
                 "Gas limit {} outside [{}, {}]",
@@ -168,12 +217,10 @@ impl Mempool {
                 self.config.max_gas_per_tx
             ));
         }
-
-        // Check 3b: The gas limit must cover the payload's intrinsic gas, and
-        // the tip cannot exceed the fee cap (both would make the block invalid).
+        // The gas limit covers the payload's intrinsic gas, and the tip does
+        // not exceed the fee cap (both would make the block invalid).
         tx.check_fee_rules(0).map_err(|e| anyhow!(e))?;
 
-        // Check 4: Minimum fee requirement
         if tx.max_priority_fee_per_gas < self.config.min_fee_per_gas {
             return Err(anyhow!(
                 "Transaction fee {} is below minimum {}",
@@ -181,13 +228,6 @@ impl Mempool {
                 self.config.min_fee_per_gas
             ));
         }
-
-        // Check 5: Not already in mempool
-        let seen_txs = self.seen_txs.lock();
-        if seen_txs.contains(&tx.signature) {
-            return Err(anyhow!("Transaction already in mempool"));
-        }
-
         Ok(())
     }
 
@@ -210,248 +250,194 @@ impl Mempool {
         Ok(())
     }
 
-    /// Add a transaction to the mempool with validation
+    /// Add a transaction.
+    ///
+    /// - A transaction already pooled (same hash) is refused.
+    /// - Same sender and nonce as a pooled one: it replaces it only if both
+    ///   fees are at least [`REPLACE_BUMP_PERCENT`] higher (replace-by-fee).
+    /// - A full pool evicts its lowest-priority transaction (and that
+    ///   sender's later nonces) only if the new one pays more; otherwise the
+    ///   new one is refused.
+    /// - Transactions older than `tx_ttl` are dropped.
     pub fn add_transaction(&self, tx: Transaction) -> Result<()> {
-        // Step 1: Validate the transaction
         self.validate_transaction(&tx)?;
+        let hash = tx.hash();
+        let now = Instant::now();
+        let mut pool = self.pool.lock();
+        pool.prune_expired(now, self.config.tx_ttl);
 
-        // Step 2: Check sender limits & track min nonce
-        let mut sender_state = self.sender_state.lock();
-        let sender_entry = sender_state.entry(tx.sender).or_insert((0, u64::MAX));
-        let count = &mut sender_entry.0;
-        let next_nonce = sender_entry.1;
+        if pool.by_hash.contains_key(&hash) {
+            return Err(anyhow!("Transaction already in mempool"));
+        }
+        if let Some(next) = pool.next_nonce.get(&tx.sender) {
+            if tx.nonce < *next {
+                return Err(anyhow!(
+                    "Nonce too low: expected >= {}, got {}",
+                    next,
+                    tx.nonce
+                ));
+            }
+        }
 
-        if *count >= self.config.max_per_sender {
+        // Replace-by-fee.
+        let existing = pool
+            .by_sender
+            .get(&tx.sender)
+            .and_then(|n| n.get(&tx.nonce))
+            .copied();
+        if let Some(old_hash) = existing {
+            let old = &pool.by_hash[&old_hash].tx;
+            if !bumped_enough(tx.max_fee_per_gas, old.max_fee_per_gas)
+                || !bumped_enough(tx.max_priority_fee_per_gas, old.max_priority_fee_per_gas)
+            {
+                return Err(anyhow!(
+                    "Replacement underpriced: raise max fee and priority fee by at least {}%",
+                    REPLACE_BUMP_PERCENT
+                ));
+            }
+            pool.remove(&old_hash);
+            pool.insert(tx, hash, now);
+            debug!("Replaced transaction {}", hex::encode(old_hash));
+            return Ok(());
+        }
+
+        let pending = pool.by_sender.get(&tx.sender).map_or(0, |n| n.len());
+        if pending >= self.config.max_per_sender {
             return Err(anyhow!(
                 "Sender has reached maximum transactions limit ({})",
                 self.config.max_per_sender
             ));
         }
 
-        // Step 3: Track minimum nonce for sender (rejects replayed transactions)
-        if next_nonce != u64::MAX && tx.nonce < next_nonce {
-            return Err(anyhow!(
-                "Nonce too low: expected >= {}, got {}",
-                next_nonce,
-                tx.nonce
-            ));
-        }
-        if tx.nonce < next_nonce {
-            sender_entry.1 = tx.nonce;
-        }
-
-        // Step 4: Get timestamp for ordering
-        drop(sender_state);
-
-        let mut timestamp_counter = self.timestamp_counter.lock();
-        let timestamp = *timestamp_counter;
-        *timestamp_counter += 1;
-
-        // Step 5: Add to priority queue with eviction if needed
-        drop(timestamp_counter);
-        let mut transactions = self.transactions.lock();
-        let mut seen_txs = self.seen_txs.lock();
-
-        // Check capacity - evict lowest fee transaction if full
-        if transactions.len() >= self.config.max_capacity {
-            // BinaryHeap is a max-heap, so we need to drain to find min
-            let mut all_txs: Vec<PrioritizedTransaction> = transactions.drain().collect();
-
-            // Find the one with smallest fee
-            if let Some(min_idx) = all_txs
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, p)| p.fee)
-                .map(|(idx, _)| idx)
-            {
-                let evicted = all_txs.remove(min_idx);
-                seen_txs.remove(&evicted.tx.signature);
-
-                // Re-insert remaining transactions
-                for ptx in all_txs {
-                    transactions.push(ptx);
-                }
-
-                // Update sender count outside the hot loop
-                let mut sender_state = self.sender_state.lock();
-                if let Some((count, _)) = sender_state.get_mut(&evicted.tx.sender) {
-                    *count = count.saturating_sub(1);
-                }
-
-                warn!(
-                    "Evicted low-fee transaction (fee={}) to make room",
-                    evicted.fee
-                );
-            } else {
-                return Err(anyhow!("Mempool is full and no transactions to evict"));
+        if pool.by_hash.len() >= self.config.max_capacity {
+            let Some(&(lowest, _, victim)) = pool.by_priority.first() else {
+                return Err(anyhow!("Mempool is full"));
+            };
+            if eviction_priority(&tx) <= lowest {
+                return Err(anyhow!(
+                    "Mempool is full: priority fee must exceed {} to enter",
+                    lowest
+                ));
             }
+            let evicted = pool.remove_with_successors(&victim);
+            debug!(
+                "Evicted {} transaction(s) with priority fee {} to make room",
+                evicted, lowest
+            );
         }
 
-        // Step 6: Insert the transaction
-        let priority_tx = PrioritizedTransaction {
-            fee: tx.max_priority_fee_per_gas,
-            timestamp,
-            tx: tx.clone(),
-        };
-
-        transactions.push(priority_tx);
-        seen_txs.insert(tx.signature.clone());
-
-        // Update sender count
-        let mut sender_state = self.sender_state.lock();
-        if let Some((ref mut count, _)) = sender_state.get_mut(&tx.sender) {
-            *count += 1;
-        }
-
-        info!(
-            "Transaction added to mempool. Count: {}",
-            transactions.len()
-        );
+        pool.insert(tx, hash, now);
         debug!(
-            "  Sender: {:?}, Nonce: {}, Fee: {}",
-            tx.sender, tx.nonce, tx.max_priority_fee_per_gas
+            "Transaction added to mempool. Count: {}",
+            pool.by_hash.len()
         );
-
         Ok(())
     }
 
-    /// Select up to `limit` transactions for a block, without removing them.
-    ///
-    /// Each sender's transactions are taken in nonce order starting from its
-    /// next expected nonce (so one sender can have several in a block);
-    /// across senders, the highest fee goes first. The pool is unchanged —
-    /// transactions leave it only when a block including them is finalized
-    /// (`remove_transactions`), so a proposal that fails to finalize loses
-    /// nothing.
+    /// Select up to `limit` transactions for a block, without removing
+    /// them, as if the block's base fee were 0. See [`Self::get_transactions_at`].
     pub fn get_transactions(&self, limit: usize) -> Vec<Transaction> {
-        let transactions = self.transactions.lock();
-        let sender_state = self.sender_state.lock();
+        self.get_transactions_at(limit, 0)
+    }
 
-        let mut queues: HashMap<[u8; 20], Vec<&PrioritizedTransaction>> = HashMap::new();
-        for ptx in transactions.iter() {
-            queues.entry(ptx.tx.sender).or_default().push(ptx);
-        }
-        let mut cursors: HashMap<[u8; 20], (usize, u64)> = HashMap::new();
-        for (sender, queue) in queues.iter_mut() {
-            queue.sort_by_key(|p| (p.tx.nonce, std::cmp::Reverse(p.fee), p.timestamp));
-            let expected = sender_state
+    /// Select up to `limit` transactions for a block with `base_fee`.
+    ///
+    /// Each sender's transactions are taken in nonce order from its next
+    /// nonce; a gap, or a transaction whose fee cap is below `base_fee`,
+    /// stops that sender. Across senders the highest effective tip
+    /// (`min(tip, max_fee − base_fee)`, what the proposer earns) goes first,
+    /// then the oldest. The pool is unchanged: transactions leave it when a
+    /// block including them is finalized (`remove_transactions`).
+    pub fn get_transactions_at(&self, limit: usize, base_fee: u64) -> Vec<Transaction> {
+        let mut pool = self.pool.lock();
+        pool.prune_expired(Instant::now(), self.config.tx_ttl);
+
+        // (effective tip, oldest first, sender, nonce)
+        let mut heads: BinaryHeap<(u64, Reverse<u64>, [u8; 20], u64)> = BinaryHeap::new();
+        let candidate = |pool: &Pool, sender: &[u8; 20], nonce: u64| {
+            let hash = pool.by_sender.get(sender)?.get(&nonce)?;
+            let entry = pool.by_hash.get(hash)?;
+            let tip = effective_tip(&entry.tx, base_fee)?;
+            Some((tip, Reverse(entry.seq), *sender, nonce))
+        };
+        for (sender, nonces) in &pool.by_sender {
+            let start = pool
+                .next_nonce
                 .get(sender)
-                .map(|(_, n)| *n)
-                .filter(|n| *n != u64::MAX)
-                .unwrap_or(queue[0].tx.nonce);
-            cursors.insert(*sender, (0, expected));
+                .copied()
+                .or_else(|| nonces.keys().next().copied());
+            if let Some(c) = start.and_then(|n| candidate(&pool, sender, n)) {
+                heads.push(c);
+            }
         }
 
-        let mut result = Vec::with_capacity(limit.min(transactions.len()));
+        let mut result = Vec::with_capacity(limit.min(pool.by_hash.len()));
         while result.len() < limit {
-            // Each sender's candidate is its first queued tx with the expected
-            // nonce (stale lower nonces are skipped; a gap blocks the sender).
-            let mut best: Option<(&[u8; 20], usize, &PrioritizedTransaction)> = None;
-            for (sender, queue) in queues.iter() {
-                let (mut idx, expected) = cursors[sender];
-                while idx < queue.len() && queue[idx].tx.nonce < expected {
-                    idx += 1;
-                }
-                if idx < queue.len() && queue[idx].tx.nonce == expected {
-                    let candidate = queue[idx];
-                    if best.is_none_or(|(_, _, b)| candidate > b) {
-                        best = Some((sender, idx, candidate));
-                    }
-                }
-            }
-            let Some((sender, idx, ptx)) = best else {
+            let Some((_, _, sender, nonce)) = heads.pop() else {
                 break;
             };
-            result.push(ptx.tx.clone());
-            let sender = *sender;
-            cursors.insert(sender, (idx + 1, ptx.tx.nonce + 1));
+            let hash = pool.by_sender[&sender][&nonce];
+            result.push(pool.by_hash[&hash].tx.clone());
+            if let Some(c) = nonce
+                .checked_add(1)
+                .and_then(|n| candidate(&pool, &sender, n))
+            {
+                heads.push(c);
+            }
         }
-
         result
     }
 
-    /// Remove transactions that have been included in a finalized block, and
-    /// advance each sender's expected nonce past them. Pooled transactions
-    /// whose nonce is now stale are dropped too.
+    /// Remove transactions included in a finalized block and advance each
+    /// sender's next nonce past them. Pooled transactions whose nonce is now
+    /// used (e.g. a different transaction with the same nonce) are dropped.
     pub fn remove_transactions(&self, txs: &[Transaction]) {
-        let mut transactions = self.transactions.lock();
-        let mut seen_txs = self.seen_txs.lock();
-        let mut sender_state = self.sender_state.lock();
-
-        let mut next_nonce: HashMap<[u8; 20], u64> = HashMap::new();
+        let mut pool = self.pool.lock();
+        let mut next: HashMap<[u8; 20], u64> = HashMap::new();
         for tx in txs {
-            let n = next_nonce.entry(tx.sender).or_insert(0);
+            let n = next.entry(tx.sender).or_insert(0);
             *n = (*n).max(tx.nonce.saturating_add(1));
         }
-        let included: HashSet<&Vec<u8>> = txs.iter().map(|tx| &tx.signature).collect();
-
-        let before = transactions.len();
-        let remaining: BinaryHeap<PrioritizedTransaction> = std::mem::take(&mut *transactions)
-            .into_iter()
-            .filter(|ptx| {
-                let stale = next_nonce
-                    .get(&ptx.tx.sender)
-                    .is_some_and(|n| ptx.tx.nonce < *n);
-                let drop = stale || included.contains(&ptx.tx.signature);
-                if drop {
-                    seen_txs.remove(&ptx.tx.signature);
-                }
-                !drop
-            })
-            .collect();
-        *transactions = remaining;
-
-        // Recount per sender and advance expected nonces.
-        let mut counts: HashMap<[u8; 20], usize> = HashMap::new();
-        for ptx in transactions.iter() {
-            *counts.entry(ptx.tx.sender).or_default() += 1;
+        let before = pool.by_hash.len();
+        for tx in txs {
+            pool.remove(&tx.hash());
         }
-        for (sender, next) in next_nonce {
-            match counts.get(&sender) {
-                Some(count) => {
-                    let entry = sender_state.entry(sender).or_insert((0, next));
-                    entry.0 = *count;
-                    entry.1 = if entry.1 == u64::MAX {
-                        next
-                    } else {
-                        entry.1.max(next)
-                    };
-                }
-                None => {
-                    sender_state.remove(&sender);
-                }
+        for (sender, n) in next {
+            let stale: Vec<TxHash> = pool
+                .by_sender
+                .get(&sender)
+                .map(|m| m.range(..n).map(|(_, h)| *h).collect())
+                .unwrap_or_default();
+            for h in stale {
+                pool.remove(&h);
+            }
+            // Remembered only while the sender has pooled transactions
+            // (bounded memory); admission checks the committed nonce anyway.
+            if pool.by_sender.contains_key(&sender) {
+                let entry = pool.next_nonce.entry(sender).or_insert(n);
+                *entry = (*entry).max(n);
             }
         }
-
-        info!(
+        debug!(
             "Removed {} transactions from mempool. Remaining: {}",
-            before - transactions.len(),
-            transactions.len()
+            before - pool.by_hash.len(),
+            pool.by_hash.len()
         );
     }
 
     /// Get current size of mempool
     pub fn size(&self) -> usize {
-        let transactions = self.transactions.lock();
-        transactions.len()
+        self.pool.lock().by_hash.len()
     }
 
-    /// Get transaction count per sender (for debugging)
+    /// Number of pooled transactions from `sender`.
     pub fn get_sender_count(&self, sender: &[u8; 20]) -> Option<usize> {
-        let sender_state = self.sender_state.lock();
-        sender_state.get(sender).map(|(count, _)| *count)
+        self.pool.lock().by_sender.get(sender).map(|n| n.len())
     }
 
     /// Clear the entire mempool (useful for testing or chain reorgs)
     pub fn clear(&self) {
-        let mut transactions = self.transactions.lock();
-        let mut seen_txs = self.seen_txs.lock();
-        let mut sender_state = self.sender_state.lock();
-
-        transactions.clear();
-        seen_txs.clear();
-        sender_state.clear();
-
+        *self.pool.lock() = Pool::default();
         info!("Mempool cleared");
     }
 }
@@ -528,8 +514,13 @@ impl MevMempool {
         self.threshold_encryption.submit_decryption_share(share)
     }
 
-    /// Get ready transactions (including decrypted ones)
-    pub fn get_all_ready_transactions(&mut self, max_count: usize) -> Vec<Transaction> {
+    /// Get ready transactions (including decrypted ones) for a block with
+    /// `base_fee`.
+    pub fn get_all_ready_transactions(
+        &mut self,
+        max_count: usize,
+        base_fee: u64,
+    ) -> Vec<Transaction> {
         let mut all = Vec::new();
 
         // Get decrypted transactions
@@ -545,7 +536,9 @@ impl MevMempool {
         all.extend(revealed);
 
         // Get regular transactions
-        let regular = self.regular.get_transactions(max_count - all.len());
+        let regular = self
+            .regular
+            .get_transactions_at(max_count.saturating_sub(all.len()), base_fee);
         all.extend(regular);
 
         all
@@ -686,6 +679,7 @@ mod tests {
             min_fee_per_gas: 0,
             chain_id: Some(1),
             max_gas_per_tx: 30_000_000,
+            ..MempoolConfig::default()
         };
         let mempool = Mempool::new(config);
 
@@ -732,10 +726,122 @@ mod tests {
         let mempool = Mempool::new(MempoolConfig::default());
         let a = create_test_tx(0, 1_000_000_000, [1; 20]);
         let b = create_test_tx(0, 2_000_000_000, [1; 20]); // same nonce, other tx
-        mempool.add_transaction(a.clone()).unwrap();
         mempool.add_transaction(b).unwrap();
-        // `a` finalized (e.g. via another node's block): `b` can never execute.
+        // `a` (never in our pool) is finalized via another node's block:
+        // `b` reuses its nonce and can never execute.
         mempool.remove_transactions(&[a]);
         assert_eq!(mempool.size(), 0);
+    }
+
+    /// A signed tx with explicit fee cap and tip.
+    fn tx_with_fees(nonce: u64, max_fee: u64, tip: u64, seed: u8) -> Transaction {
+        let key = SigningKey::from_bytes(&[seed; 32]);
+        let mut tx = Transaction::test_transaction([0; 20], nonce);
+        tx.max_fee_per_gas = max_fee;
+        tx.max_priority_fee_per_gas = tip;
+        tx.chain_id = Some(1);
+        tx.sign_with(&key);
+        tx
+    }
+
+    fn small_pool(capacity: usize) -> Mempool {
+        Mempool::new(MempoolConfig {
+            max_capacity: capacity,
+            min_fee_per_gas: 0,
+            ..MempoolConfig::default()
+        })
+    }
+
+    #[test]
+    fn duplicate_hash_is_refused() {
+        let pool = small_pool(10);
+        let tx = create_test_tx(0, 1_000_000_000, [1; 20]);
+        pool.add_transaction(tx.clone()).unwrap();
+        assert!(pool.add_transaction(tx).is_err());
+        assert_eq!(pool.size(), 1);
+    }
+
+    #[test]
+    fn replace_by_fee_needs_ten_percent_on_both_fees() {
+        let pool = small_pool(10);
+        let gwei = 1_000_000_000;
+        let a = tx_with_fees(0, 10 * gwei, 2 * gwei, 1);
+        pool.add_transaction(a).unwrap();
+
+        // Higher tip but the same fee cap: underpriced.
+        assert!(pool
+            .add_transaction(tx_with_fees(0, 10 * gwei, 3 * gwei, 1))
+            .is_err());
+        // +10% on both: replaces.
+        let b = tx_with_fees(0, 11 * gwei, 2_200_000_000, 1);
+        pool.add_transaction(b.clone()).unwrap();
+        assert_eq!(pool.size(), 1);
+        assert_eq!(pool.get_transactions(10), vec![b]);
+    }
+
+    #[test]
+    fn full_pool_refuses_cheaper_and_evicts_with_successors() {
+        let pool = small_pool(3);
+        let gwei = 1_000_000_000;
+        // Sender 1: nonces 0 and 1 at 1 gwei; sender 2: 3 gwei.
+        pool.add_transaction(tx_with_fees(0, 10 * gwei, gwei, 1))
+            .unwrap();
+        pool.add_transaction(tx_with_fees(1, 10 * gwei, 2 * gwei, 1))
+            .unwrap();
+        pool.add_transaction(tx_with_fees(0, 10 * gwei, 3 * gwei, 2))
+            .unwrap();
+
+        // Not above the cheapest (1 gwei): refused, nothing evicted.
+        assert!(pool
+            .add_transaction(tx_with_fees(0, 10 * gwei, gwei, 3))
+            .is_err());
+        assert_eq!(pool.size(), 3);
+
+        // Pays more: evicts sender 1's nonce 0 and its now-stuck nonce 1.
+        pool.add_transaction(tx_with_fees(0, 10 * gwei, 5 * gwei, 3))
+            .unwrap();
+        assert_eq!(pool.size(), 2);
+        let picked = pool.get_transactions(10);
+        assert_eq!(
+            picked
+                .iter()
+                .map(|t| t.max_priority_fee_per_gas)
+                .collect::<Vec<_>>(),
+            vec![5 * gwei, 3 * gwei]
+        );
+    }
+
+    #[test]
+    fn transactions_expire_after_ttl() {
+        let pool = Mempool::new(MempoolConfig {
+            tx_ttl: Duration::from_millis(20),
+            ..MempoolConfig::default()
+        });
+        pool.add_transaction(create_test_tx(0, 1_000_000_000, [1; 20]))
+            .unwrap();
+        assert_eq!(pool.get_transactions(10).len(), 1);
+        std::thread::sleep(Duration::from_millis(40));
+        assert!(pool.get_transactions(10).is_empty());
+        assert_eq!(pool.size(), 0);
+    }
+
+    #[test]
+    fn selection_uses_effective_tip_and_skips_unpayable() {
+        let pool = small_pool(10);
+        let gwei = 1_000_000_000;
+        // A declares a huge tip but its cap leaves 1 gwei above a 9 gwei
+        // base fee; B's 2 gwei tip is fully payable. C cannot pay 9 gwei.
+        let a = tx_with_fees(0, 10 * gwei, 8 * gwei, 1);
+        let b = tx_with_fees(0, 20 * gwei, 2 * gwei, 2);
+        let c = tx_with_fees(0, 8 * gwei, 2 * gwei, 3);
+        for t in [&a, &b, &c] {
+            pool.add_transaction(t.clone()).unwrap();
+        }
+        assert_eq!(
+            pool.get_transactions_at(10, 9 * gwei),
+            vec![b.clone(), a.clone()]
+        );
+        // At base fee 0 the declared tips decide.
+        assert_eq!(pool.get_transactions_at(10, 0)[0], a);
     }
 }

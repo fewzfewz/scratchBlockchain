@@ -595,6 +595,7 @@ impl Node {
             min_fee_per_gas: 1_000_000_000,
             chain_id: Some(chain_id),
             max_gas_per_tx: config.security.max_gas_per_block,
+            ..Default::default()
         };
         let validator_pubkeys: Vec<Vec<u8>> =
             validators.iter().map(|v| v.public_key.clone()).collect();

@@ -97,8 +97,9 @@ impl TxPool {
         self.mev.lock().get_transactions(max)
     }
 
-    /// Transactions ready for block inclusion: AA bundles first, then MEV-ready pool.
-    pub fn get_transactions_for_block(&self, max: usize) -> Vec<Transaction> {
+    /// Transactions ready for a block with `base_fee`: AA bundles first, then
+    /// the MEV-ready pool, by effective tip.
+    pub fn get_transactions_for_block(&self, max: usize, base_fee: u64) -> Vec<Transaction> {
         let mut out = Vec::new();
         if max == 0 {
             return out;
@@ -109,7 +110,11 @@ impl TxPool {
         }
         let remaining = max.saturating_sub(out.len());
         if remaining > 0 {
-            out.extend(self.mev.lock().get_all_ready_transactions(remaining));
+            out.extend(
+                self.mev
+                    .lock()
+                    .get_all_ready_transactions(remaining, base_fee),
+            );
         }
         out
     }
