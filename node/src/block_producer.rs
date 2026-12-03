@@ -300,6 +300,9 @@ impl BlockExecutor {
     ) -> Result<Vec<TransactionReceipt>, Box<dyn std::error::Error>> {
         use revm::primitives::{Address, Bytes, U256};
 
+        // Drop an error left by a read outside block execution (RPC calls
+        // share the store); only errors from this block count.
+        let _ = self.evm.take_store_error();
         let mut receipts = Vec::with_capacity(block.extrinsics.len());
         let mut state_diffs = Vec::new();
         let chain_id = self.evm.chain_id();
@@ -440,7 +443,19 @@ impl BlockExecutor {
                 gas_priority_fee: Some(U256::from(tx.max_priority_fee_per_gas)),
             };
 
-            match self.evm.execute_transaction(stx) {
+            let result = self.evm.execute_transaction(stx);
+            // A database error inside the EVM is not the transaction's fault:
+            // fail the whole block (its staged writes are discarded) rather
+            // than commit state that differs from other nodes'.
+            if let Some(e) = self.evm.take_store_error() {
+                return Err(format!(
+                    "storage error executing tx {}: {}",
+                    hex::encode(tx.hash()),
+                    e
+                )
+                .into());
+            }
+            match result {
                 Ok(receipt) => {
                     // revm charged `gas_used × effective price`, burned the
                     // base fee part and paid the tip to the coinbase.

@@ -188,6 +188,12 @@ New nodes replay from genesis, and sync trusts whatever chain carries valid cert
 - `common/src/merkle.rs` has no leaf/node domain separation and duplicates the last leaf (the CVE-2012-2459 pattern). It isn't used for blocks today; delete it or fix it.
 - Consensus messages are rate-limited per *relaying* peer, so honest relays get dropped under load. Rate-limit per validator key instead.
 
+**Medium status, first batch (done; tests pass):**
+- **EVM store:** read and write errors are recorded, and the block executor fails the block after any transaction that hit one. The staged writes are discarded, and the node halts on a certified block. Balances above `u128` are an error, no longer saturated. Zero storage slots are deleted. Tests: `zero_storage_is_deleted…` and `oversized_balance_is_an_error…`.
+- **Governance, staking stats, runtime upgrades and treasury:** errors fail the block instead of being logged. Corrupt governance or runtime state is an error; it used to be silently reseeded.
+- **Signatures:** `crypto::verify_signature`, which covers votes, proposals, certificates and evidence, plus the transaction and legacy consensus checks now use `verify_strict`. Test: `small_order_key_signatures_are_rejected`. `verify_batch` is documented as sequential.
+- **Low:** removed 179 lines of commented-out code from `crypto.rs`.
+
 **Low**
 - `GenesisValidator.commission_rate: f64`. The doc comment says the transport is mplex, but it is yamux. 150 lines of commented-out code in `crypto.rs`. The timeout poll runs every 1 ms. `lockedTokens` is never decremented. `BlockProducer.validator_address` is dead code. The docs (`FEATURES*.md`, `CAPABILITIES.md`) claim more than the code delivers.
 

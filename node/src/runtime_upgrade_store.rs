@@ -23,10 +23,10 @@ pub async fn load_or_init(
 ) -> Result<RuntimeUpgradeManager, Box<dyn std::error::Error>> {
     let guard = trie.lock().await;
     if let Some(data) = guard.get(RUNTIME_KEY)? {
-        if let Ok(state) = serde_json::from_slice(&data) {
-            return Ok(state);
-        }
-        warn!("Stored runtime state failed to parse — reseeding");
+        // Corrupt consensus state must stop the block, not be replaced
+        // by a fresh seed (which would fork this node from the network).
+        return serde_json::from_slice(&data)
+            .map_err(|e| format!("stored runtime state is corrupt: {}", e).into());
     }
     drop(guard);
 

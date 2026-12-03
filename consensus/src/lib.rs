@@ -19,7 +19,7 @@ pub use bft::{BftEngine, BftEvent};
 pub use common::consensus_types::ValidatorInfo;
 use common::traits::Consensus;
 use common::types::{Block, Hash, Header};
-use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
@@ -90,7 +90,7 @@ impl FinalityVote {
         let verifying_key = VerifyingKey::from_bytes(self.voter.as_slice().try_into()?)?;
         let message = self.to_bytes();
 
-        Ok(verifying_key.verify(&message, &signature).is_ok())
+        Ok(verifying_key.verify_strict(&message, &signature).is_ok())
     }
 }
 
@@ -525,7 +525,7 @@ impl EnhancedConsensus {
         for validator_pubkey in validators {
             if let Ok(key_bytes) = validator_pubkey.as_slice().try_into() {
                 if let Ok(verifying_key) = VerifyingKey::from_bytes(key_bytes) {
-                    if verifying_key.verify(message, signature).is_ok() {
+                    if verifying_key.verify_strict(message, signature).is_ok() {
                         return Some(validator_pubkey.clone());
                     }
                 }
@@ -692,7 +692,7 @@ impl ViewChangeMessage {
         message.extend_from_slice(&self.view_number.to_le_bytes());
         message.extend_from_slice(&self.sender);
 
-        Ok(verifying_key.verify(&message, &signature).is_ok())
+        Ok(verifying_key.verify_strict(&message, &signature).is_ok())
     }
 }
 

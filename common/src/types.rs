@@ -1,4 +1,4 @@
-use ed25519_dalek::{Signature as Ed25519Signature, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature as Ed25519Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -232,7 +232,7 @@ impl Transaction {
         };
 
         let message = self.hash();
-        verifying_key.verify(&message, &signature).is_ok()
+        verifying_key.verify_strict(&message, &signature).is_ok()
     }
 
     /// Set `public_key` and `sender` from `key`, then sign `self.hash()`.

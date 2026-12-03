@@ -25,6 +25,15 @@ pub trait EvmStore: Send + Sync {
     fn put_code(&self, code_hash: B256, bytecode: Bytecode);
     fn delete_account(&self, address: &Address);
 
+    /// The first storage error since the last call, if any. The trait's
+    /// methods cannot return errors (revm's commit hook returns `()`), so a
+    /// persistent store records failed reads and writes here; the block
+    /// executor checks it after every transaction and fails the block. A
+    /// swallowed error would otherwise diverge this node's state silently.
+    fn take_error(&self) -> Option<String> {
+        None
+    }
+
     /// Deterministic state root over all EVM accounts, storage slots, and code.
     fn state_root(&self) -> [u8; 32] {
         use sha2::{Digest, Sha256};
@@ -365,6 +374,11 @@ impl EvmExecutor {
 
     pub fn chain_id(&self) -> u64 {
         self.chain_id
+    }
+
+    /// See [`EvmStore::take_error`].
+    pub fn take_store_error(&self) -> Option<String> {
+        self.db.store.take_error()
     }
 
     /// Set the block being executed (see [`BlockParams`]).

@@ -1516,17 +1516,21 @@ impl Node {
             );
         }
 
+        // Everything below is part of the state transition. A failure here
+        // is a storage error or corrupt state (rule violations by a single
+        // transaction are recorded as failed receipts instead), so it fails
+        // the block: the staged writes are discarded and, for a certified
+        // block, the node halts rather than commit a state root that differs
+        // from the network's. These used to be logged and skipped.
         if !proposer.is_empty() {
-            if let Err(e) = node::governance_store::record_block_stats(
+            node::governance_store::record_block_stats(
                 &self.state_trie,
                 &certifying,
                 block.header.slot,
                 &proposer,
             )
             .await
-            {
-                warn!("Error recording block stats: {}", e);
-            }
+            .map_err(|e| format!("recording block stats: {}", e))?;
         }
 
         let rewards = {
@@ -1563,14 +1567,12 @@ impl Node {
                     receipts[i] = receipt;
                 }
             }
-            Err(e) => warn!("Error applying governance actions: {}", e),
+            Err(e) => return Err(format!("applying governance actions: {}", e).into()),
         }
 
-        if let Err(e) =
-            node::runtime_upgrade_store::apply_at_height(&self.state_trie, block.header.slot).await
-        {
-            warn!("Error applying runtime upgrades: {}", e);
-        }
+        node::runtime_upgrade_store::apply_at_height(&self.state_trie, block.header.slot)
+            .await
+            .map_err(|e| format!("applying runtime upgrades: {}", e))?;
 
         // Base fees were taken from senders and are gone from accounts: 10%
         // funds the treasury, the rest is burned. (This used to credit the
@@ -1585,11 +1587,9 @@ impl Node {
                 to_treasury,
                 fees.tips
             );
-            if let Err(e) =
-                node::governance_store::collect_treasury_fee(&self.state_trie, to_treasury).await
-            {
-                warn!("Treasury fee collection failed: {}", e);
-            }
+            node::governance_store::collect_treasury_fee(&self.state_trie, to_treasury)
+                .await
+                .map_err(|e| format!("treasury fee collection: {}", e))?;
         }
 
         Ok(receipts)
