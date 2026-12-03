@@ -133,3 +133,75 @@ pub async fn current_version(
     let state = load(trie).await?;
     Ok(state.current_version().clone())
 }
+
+/// Err if this binary cannot execute under the chain's active spec; warns
+/// while an upgrade it cannot run is scheduled. Called before executing
+/// blocks and after committing each one.
+pub async fn check_supported(
+    trie: &Arc<Mutex<PatriciaTrie>>,
+    height: u64,
+    warn_upcoming: bool,
+) -> Result<(), String> {
+    let state = load(trie).await.map_err(|e| e.to_string())?;
+    if let Some(reason) = crate::runtime_upgrade::unsupported(state.current_version().spec_version)
+    {
+        return Err(format!("upgrade required at height {}: {}", height, reason));
+    }
+    if let Some((at, spec)) = state.next_unsupported().filter(|_| warn_upcoming) {
+        warn!(
+            "⚠️ Upgrade to spec {} activates after block {} ({} blocks from now); \
+             this binary supports up to {} and will stop there",
+            spec,
+            at,
+            at.saturating_sub(height),
+            crate::runtime_upgrade::SUPPORTED_SPEC_VERSION
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime_upgrade::{SUPPORTED_SPEC_VERSION, UPGRADE_DELAY_BLOCKS};
+
+    fn trie() -> Arc<Mutex<PatriciaTrie>> {
+        Arc::new(Mutex::new(
+            PatriciaTrie::new(Arc::new(storage::MemDb::new())).unwrap(),
+        ))
+    }
+
+    fn next_version() -> RuntimeVersion {
+        RuntimeVersion {
+            spec_version: SUPPORTED_SPEC_VERSION + 1,
+            impl_version: SUPPORTED_SPEC_VERSION + 1,
+            ..default_version()
+        }
+    }
+
+    /// An old binary keeps running until the upgrade activates, then stops.
+    #[tokio::test]
+    async fn old_binary_halts_after_activation_height() {
+        let t = trie();
+        load_or_init(&t).await.unwrap();
+        let at = 100 + UPGRADE_DELAY_BLOCKS;
+        let id = propose_upgrade(&t, next_version(), [1; 32], at, [0; 20])
+            .await
+            .unwrap();
+        approve_upgrade(&t, id).await.unwrap();
+
+        // Scheduled but not active: still runs (and warns).
+        assert!(check_supported(&t, 100, true).await.is_ok());
+        assert_eq!(
+            load(&t).await.unwrap().next_unsupported(),
+            Some((at, SUPPORTED_SPEC_VERSION + 1))
+        );
+        apply_at_height(&t, at - 1).await.unwrap();
+        assert!(check_supported(&t, at - 1, true).await.is_ok());
+
+        // Block `at` activates it: from here this binary must stop.
+        apply_at_height(&t, at).await.unwrap();
+        let err = check_supported(&t, at, true).await.unwrap_err();
+        assert!(err.contains("upgrade required"), "{}", err);
+    }
+}

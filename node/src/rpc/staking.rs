@@ -6,9 +6,12 @@ pub(super) async fn handle_runtime_version(
     state_trie: Arc<Mutex<PatriciaTrie>>,
 ) -> Result<impl warp::Reply, Infallible> {
     match crate::runtime_upgrade_store::current_version(&state_trie).await {
-        Ok(version) => Ok(warp::reply::json(
-            &serde_json::json!({ "version": version }),
-        )),
+        Ok(version) => Ok(warp::reply::json(&serde_json::json!({
+            "version": version,
+            // What this node's binary implements: below the chain's (or a
+            // scheduled) spec version, it needs upgrading.
+            "binary_supported_spec_version": crate::runtime_upgrade::SUPPORTED_SPEC_VERSION,
+        }))),
         Err(e) => Ok(warp::reply::json(
             &serde_json::json!({ "error": e.to_string() }),
         )),

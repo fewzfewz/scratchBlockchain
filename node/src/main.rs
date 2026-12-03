@@ -528,6 +528,16 @@ impl Node {
             info!("🌱 Genesis state root {}", hex::encode(root));
         }
         node::data_dir::write_manifest(Path::new(data_dir), &manifest)?;
+        node::runtime_upgrade_store::check_supported(
+            &state_trie,
+            chain_store.get_latest_height()?.unwrap_or(0),
+            true,
+        )
+        .await?;
+        info!(
+            "🧬 Runtime spec support: up to v{}",
+            node::runtime_upgrade::SUPPORTED_SPEC_VERSION
+        );
         if chain_store.get_state_root()?.is_none() {
             return Err(
                 "Database has no state root (created before Phase 3). Wipe the data directory and restart."
@@ -900,7 +910,7 @@ impl Node {
             pending_events.extend(new_events);
 
             if let Some(reason) = self.fatal_error.take() {
-                tracing::error!("🛑 State diverged from the network — stopping: {}", reason);
+                tracing::error!("🛑 Stopping the node: {}", reason);
                 self.shutdown().await?;
                 return Err(reason.into());
             }
@@ -1430,6 +1440,15 @@ impl Node {
         &mut self,
         block: &Block,
     ) -> Result<Vec<execution::evm::TransactionReceipt>, Box<dyn std::error::Error>> {
+        // Never execute a block under rules this binary does not implement
+        // (e.g. a node syncing past an upgrade on the old release).
+        if let Err(e) =
+            node::runtime_upgrade_store::check_supported(&self.state_trie, block.header.slot, false)
+                .await
+        {
+            self.fatal_error = Some(e.clone());
+            return Err(e.into());
+        }
         let expected = self
             .chain_store
             .get_state_root()?
@@ -1476,6 +1495,15 @@ impl Node {
             self.staged.discard();
             self.state_trie.lock().await.reload_root()?;
             return Err(e);
+        }
+        // This block may have activated an upgrade: an old binary stops here,
+        // at the same height on every node, before executing the next block.
+        if let Err(e) =
+            node::runtime_upgrade_store::check_supported(&self.state_trie, block.header.slot, true)
+                .await
+        {
+            tracing::error!("🛑 {}", e);
+            self.fatal_error = Some(e);
         }
         debug!(
             "State root after slot {}: {}",

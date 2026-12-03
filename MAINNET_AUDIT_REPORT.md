@@ -211,6 +211,13 @@ New nodes replay from genesis, and sync trusts whatever chain carries valid cert
 - **Expiry:** transactions leave the pool after `tx_ttl`, 3h by default.
 - **Block selection:** blocks take the highest effective tip at the block's base fee, `min(tip, max_fee − base_fee)`. A transaction that cannot pay the base fee stops that sender's queue.
 
+**Medium status, runtime upgrades (done; tests pass):** this follows the Cosmos `x/upgrade` model (`node/src/runtime_upgrade.rs`).
+- **Supported spec:** each binary declares `SUPPORTED_SPEC_VERSION`.
+- **Activation delay:** a passed software upgrade activates `UPGRADE_DELAY_BLOCKS` (28,800, about 24h) after passing. It used to be 10 blocks.
+- **Halting old binaries:** a binary below the chain's active spec stops in three places: at startup, before executing any block (which covers sync), and right after committing the activation block. Every old node therefore halts at the same height.
+- **Early installs and warnings:** new binaries can be installed early, because rules are gated on the active spec in state. An upcoming upgrade that the binary can't run is logged on every block, and `/runtime/version` reports `binary_supported_spec_version`.
+- **Test:** `old_binary_halts_after_activation_height`.
+
 **Low**
 - `GenesisValidator.commission_rate: f64`. The doc comment says the transport is mplex, but it is yamux. 150 lines of commented-out code in `crypto.rs`. The timeout poll runs every 1 ms. `lockedTokens` is never decremented. `BlockProducer.validator_address` is dead code. The docs (`FEATURES*.md`, `CAPABILITIES.md`) claim more than the code delivers.
 

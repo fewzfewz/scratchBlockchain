@@ -1,5 +1,42 @@
+//! # Upgrade plan (modelled on Cosmos `x/upgrade`)
+//!
+//! A passed `SoftwareUpgrade` proposal schedules spec version `v` at block
+//! `A = passed + UPGRADE_DELAY_BLOCKS`. At the end of block `A` it becomes
+//! the chain's active spec, and every block after `A` executes under it.
+//!
+//! - A binary implements specs up to [`SUPPORTED_SPEC_VERSION`]. If the
+//!   active spec is higher, the node stops: at startup, while syncing, and
+//!   right after committing block `A` — so every old binary halts at the
+//!   same height instead of executing new blocks under old rules.
+//! - A new binary can be installed any time before `A`: rule changes are
+//!   gated on the *active* spec in state (`spec >= v`), not on the binary,
+//!   so it executes old blocks exactly as before.
+//! - While an upgrade this binary cannot run is scheduled, each block logs
+//!   a warning with the height and required version.
+//!
+//! To ship a rule change: bump `SUPPORTED_SPEC_VERSION`, gate the new code
+//! on the active spec, release, then pass the governance proposal.
+
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+
+/// Highest spec version this binary implements. Genesis starts at 1.
+pub const SUPPORTED_SPEC_VERSION: u32 = 1;
+
+/// Blocks between a software upgrade passing and activating: operators'
+/// time to install the new binary (~24 h at 3 s blocks).
+pub const UPGRADE_DELAY_BLOCKS: u64 = 28_800;
+
+/// Why the node must not execute under the chain's active spec.
+pub fn unsupported(active_spec: u32) -> Option<String> {
+    (active_spec > SUPPORTED_SPEC_VERSION).then(|| {
+        format!(
+            "the chain runs spec version {} but this binary implements up to {}: \
+             install the release for spec {} and restart",
+            active_spec, SUPPORTED_SPEC_VERSION, active_spec
+        )
+    })
+}
 
 /// Runtime version information
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -115,6 +152,16 @@ impl RuntimeUpgradeManager {
     /// Get current runtime version
     pub fn current_version(&self) -> &RuntimeVersion {
         &self.current_version
+    }
+
+    /// The first approved upgrade this binary cannot run:
+    /// `(activation height, spec version)`.
+    pub fn next_unsupported(&self) -> Option<(u64, u32)> {
+        self.pending_upgrades
+            .values()
+            .filter(|p| p.approved && p.new_version.spec_version > SUPPORTED_SPEC_VERSION)
+            .map(|p| (p.activation_height, p.new_version.spec_version))
+            .min()
     }
 
     /// Pending upgrade proposals (approved or not).

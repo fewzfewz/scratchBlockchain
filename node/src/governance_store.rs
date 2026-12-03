@@ -445,7 +445,9 @@ async fn on_proposal_executed(
         spec_version,
         impl_version: spec_version,
     };
-    let activation_height = current_block.saturating_add(10);
+    // Operators need time to install the new binary before it activates.
+    let activation_height =
+        current_block.saturating_add(crate::runtime_upgrade::UPGRADE_DELAY_BLOCKS);
 
     let upgrade_id = crate::runtime_upgrade_store::propose_upgrade(
         trie,
