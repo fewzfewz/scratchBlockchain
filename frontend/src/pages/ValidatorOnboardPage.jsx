@@ -4,8 +4,21 @@ import { Shield, RefreshCw, CheckCircle2, AlertCircle, ExternalLink, BookOpen, A
 import { adminHeaders, signAndSubmit, waitForReceipt, walletAddress, loadWalletKeyPair, toHex, getApiUrl, nblToWei } from '../lib/chain.js'
 import { Page, PageHeader, Card, Field, Button, Notice, Badge, KeyValue, buttonClass, inputClass } from '../components/ui.jsx'
 
+// Public entry point of the network (the Render `nebula-seed` service): libp2p
+// over secure WebSocket. Override with VITE_P2P_BOOTSTRAP (comma-separated).
+const P2P_BOOTSTRAP = (import.meta.env.VITE_P2P_BOOTSTRAP || '/dns4/nebula-seed.onrender.com/tcp/443/wss')
+  .split(',').map((a) => a.trim()).filter(Boolean)
+const NODE_IMAGE = import.meta.env.VITE_NODE_IMAGE || 'ghcr.io/fewzfewz/nebula-node:main'
+const DOCKER_RUN = `docker run -d --name nebula-node --restart unless-stopped \\
+  -p 26656:26656 -p 8545:8545 \\
+  -v nebula-data:/data \\
+  -v "$PWD/validator_key.json:/data/validator_key.json:ro" \\
+  -v "$PWD/validator.toml:/etc/nebula/node.toml:ro" \\
+  ${NODE_IMAGE} \\
+  start --config /etc/nebula/node.toml --genesis /etc/nebula/multi-genesis.json`
+
 const GRAFANA_URL = import.meta.env.VITE_GRAFANA_URL || (import.meta.env.DEV ? 'http://localhost:3002/d/validator-onboarding/validator-onboarding' : '')
-const ONBOARDING_DOC = 'https://github.com/fewzfewz/scratchBlockchain/blob/main/docs/validator-onboarding.md'
+const ONBOARDING_DOC = 'https://github.com/fewzfewz/scratchBlockchain/blob/main/docs/JOIN_NETWORK.md'
 
 const fmtNbl = (wei) => `${(Number(wei || 0) / 1e18).toLocaleString(undefined, { maximumFractionDigits: 4 })} NBL`
 
@@ -138,11 +151,11 @@ export default function ValidatorOnboardPage() {
 
 
   const steps = [
-    { n: 1, title: 'Provision hardware or Render', body: '4+ CPU cores, 16 GB RAM, 500 GB SSD (or Render Private Service). Open P2P 26656, RPC 8545, and metrics 9090.' },
-    { n: 2, title: 'Build the node', body: 'cargo build -p node --release (or use Dockerfile / ghcr.io image).' },
-    { n: 3, title: 'Generate keys', body: 'Run modular-node key-gen --output validator_key.json (or mount via Render Secret Files).' },
-    { n: 4, title: 'Configure genesis', body: 'Point --genesis at the shared genesis.json and set data_dir = "/data" in node config.' },
-    { n: 5, title: 'Join the network', body: 'Set bootstrap_nodes in config.toml or call POST /connect_peer with peer multiaddrs.' },
+    { n: 1, title: 'Provision a machine', body: 'Any always-on Linux host with Docker: 2+ cores, 4 GB RAM, 20 GB SSD for the testnet. No inbound ports are required (the node dials the public seed over WebSocket); opening P2P 26656 lets other nodes dial you too.' },
+    { n: 2, title: 'Get the node', body: `Pull ${NODE_IMAGE} (or build: cargo build -p node --release). The image contains the network genesis at /etc/nebula/multi-genesis.json.` },
+    { n: 3, title: 'Key', body: 'Download validator_key.json below: it is your wallet key, which becomes your consensus key when you register. Keep it secret and back it up.' },
+    { n: 4, title: 'Config', body: 'Download validator.toml below: numeric chain ID 1, the public seed as bootstrap peer, data in /data.' },
+    { n: 5, title: 'Start & sync', body: 'Run the Docker command below. The node syncs from genesis (logs: "Processed block"); wait until it reaches the explorer height before registering.' },
     { n: 6, title: 'Register stake', body: 'Submit a signed register_validator transaction (bonds min 1 NBL), or a delegate transaction, via POST /submit_tx.' },
     { n: 7, title: 'Monitor & alert', body: 'Scrape :9090/metrics in Prometheus/Grafana; Alertmanager fires on ValidatorDown / ConsensusStalled.' },
   ]
@@ -190,10 +203,13 @@ export default function ValidatorOnboardPage() {
 
   const downloadValidatorToml = () => {
     const toml = `[network]
-chain_id = "nebula-testnet-1"
+chain_id = "modular-testnet-1"
+# Must match the network: signed into every transaction and vote.
+numeric_chain_id = 1
 p2p_port = 26656
 rpc_port = 26657
-bootstrap_nodes = []
+# The public seed node (libp2p over secure WebSocket).
+bootstrap_nodes = [${P2P_BOOTSTRAP.map((a) => `"${a}"`).join(', ')}]
 
 [consensus]
 block_time_ms = 3000
@@ -210,6 +226,7 @@ data_dir = "/data"
 enabled = true
 address = "0.0.0.0:8545"
 cors_origins = ["*"]
+dev_mode = false
 
 [metrics]
 enabled = true
@@ -254,7 +271,7 @@ address = "0.0.0.0:9090"
           <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-950/50 border border-slate-200/80 dark:border-slate-800">
             <div className="text-xs font-semibold uppercase tracking-wider text-cyan-600 dark:text-cyan-400 mb-1">2. Start Your Node</div>
             <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
-              Download <code className="font-mono">validator_key.json</code> and <code className="font-mono">validator.toml</code> below, then run the Docker command with ports <code className="font-mono">26656</code> &amp; <code className="font-mono">8545</code> open before registering.
+              Download <code className="font-mono">validator_key.json</code> and <code className="font-mono">validator.toml</code> below, run the Docker command, and register once it has synced to the current height.
             </p>
           </div>
           <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-950/50 border border-slate-200/80 dark:border-slate-800">
@@ -318,7 +335,8 @@ address = "0.0.0.0:9090"
                   <Button type="button" variant="secondary" size="sm" icon={Download} onClick={downloadValidatorKey}>validator_key.json</Button>
                   <Button type="button" variant="secondary" size="sm" icon={Download} onClick={downloadValidatorToml}>validator.toml</Button>
                 </div>
-                <pre className="text-[11px] font-mono bg-slate-50 dark:bg-slate-950/50 border border-slate-100 dark:border-slate-800 rounded-xl p-2.5 overflow-x-auto">docker run -d -p 26656:26656 -p 8545:8545 -v ./validator_key.json:/data/validator_key.json -v ./validator.toml:/etc/nebula/config.toml ghcr.io/fewzfewz/nebula-node:main</pre>
+                <pre className="text-[11px] font-mono bg-slate-50 dark:bg-slate-950/50 border border-slate-100 dark:border-slate-800 rounded-xl p-2.5 overflow-x-auto whitespace-pre">{DOCKER_RUN}</pre>
+                <div className="text-[11px] text-slate-500">Full node only (no voting)? Set <code className="font-mono">enabled = false</code> under <code className="font-mono">[validator]</code> and skip registering. Guide: docs/JOIN_NETWORK.md.</div>
               </div>
             )}
             <Notice type={regKind}>{registerMsg}</Notice>

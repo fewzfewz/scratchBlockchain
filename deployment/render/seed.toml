@@ -1,0 +1,39 @@
+# Public seed node: the network's entry point for nodes outside Render.
+#
+# Render exposes only HTTP(S) publicly, so this node accepts libp2p over
+# WebSocket on $PORT (NODE_NETWORK_P2P_WS_PORT); Render terminates TLS on
+# 443. Outside nodes bootstrap with
+#   /dns4/<this service>.onrender.com/tcp/443/wss
+# It also sits on Render's private network with the validators (TCP below),
+# so it relays gossip and serves block sync between the two sides.
+[network]
+chain_id = "modular-testnet-1"
+numeric_chain_id = 1
+p2p_port = 26656
+rpc_port = 26657
+bootstrap_nodes = [
+  "/dns4/nebula-validator-1/tcp/26656",
+  "/dns4/nebula-validator-2/tcp/26656",
+  "/dns4/nebula-validator-3/tcp/26656",
+  "/dns4/nebula-validator-4/tcp/26656"
+]
+
+[consensus]
+block_time_ms = 3000
+
+[validator]
+enabled = false
+
+[storage]
+data_dir = "/data"
+
+# Not public (Render routes only $PORT, the P2P WebSocket); handy for
+# checking the node from a Render shell: curl localhost:8545/health
+[api]
+enabled = true
+address = "0.0.0.0:8545"
+dev_mode = false
+
+[metrics]
+enabled = true
+address = "0.0.0.0:9090"

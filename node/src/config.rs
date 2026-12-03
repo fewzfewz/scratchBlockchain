@@ -93,6 +93,13 @@ pub struct NetworkConfig {
     #[serde(default = "default_ws_port")]
     pub ws_port: u16,
 
+    /// Also accept P2P connections over WebSocket (`/tcp/N/ws`) on this
+    /// port. For hosts that only expose HTTP(S) publicly, such as a Render
+    /// web service: peers then dial `/dns4/<host>/tcp/443/wss`.
+    /// Env: `NODE_NETWORK_P2P_WS_PORT`.
+    #[serde(default)]
+    pub p2p_ws_port: Option<u16>,
+
     /// Bootstrap nodes (multiaddresses for initial peer discovery)
     #[serde(default)]
     pub bootstrap_nodes: Vec<String>,
@@ -455,6 +462,10 @@ impl NodeConfig {
             }
         }
 
+        if let Ok(val) = env::var("NODE_NETWORK_P2P_WS_PORT") {
+            // A typo must not silently disable the public listener.
+            self.network.p2p_ws_port = Some(val.parse().unwrap_or(0));
+        }
         if let Ok(val) = env::var("NODE_NETWORK_RPC_PORT") {
             if let Ok(port) = val.parse() {
                 self.network.rpc_port = port;
@@ -536,6 +547,13 @@ impl NodeConfig {
             anyhow::bail!("Invalid P2P port: {}", self.network.p2p_port);
         }
 
+        if self.network.p2p_ws_port == Some(0) {
+            anyhow::bail!("Invalid P2P WebSocket port (NODE_NETWORK_P2P_WS_PORT)");
+        }
+        if self.network.p2p_ws_port == Some(self.network.p2p_port) {
+            anyhow::bail!("P2P TCP and WebSocket ports cannot be the same");
+        }
+
         if self.network.rpc_port == 0 {
             anyhow::bail!("Invalid RPC port: {}", self.network.rpc_port);
         }
@@ -575,6 +593,7 @@ impl NodeConfig {
                 p2p_port: 9000,
                 rpc_port: 9933,
                 ws_port: 9944,
+                p2p_ws_port: None,
                 bootstrap_nodes: vec![],
                 max_peers: 50,
                 peer_timeout_secs: 10,

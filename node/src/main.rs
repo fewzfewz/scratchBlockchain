@@ -723,6 +723,15 @@ impl Node {
         network_cmd_sender
             .send(NetworkCommand::StartListening(p2p_addr))
             .await?;
+        if let Some(ws_port) = config.network.p2p_ws_port {
+            let ws_addr: libp2p::Multiaddr = format!("/ip4/0.0.0.0/tcp/{}/ws", ws_port)
+                .parse()
+                .map_err(|e| format!("Invalid P2P WebSocket address: {}", e))?;
+            info!("🌐 Accepting P2P over WebSocket on port {}", ws_port);
+            network_cmd_sender
+                .send(NetworkCommand::StartListening(ws_addr))
+                .await?;
+        }
 
         // Spawn network task
         tokio::spawn(network.run());

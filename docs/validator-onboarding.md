@@ -1,5 +1,7 @@
 # Validator Onboarding Guide
 
+> **Start with [JOIN_NETWORK.md](JOIN_NETWORK.md)**: the current, tested steps to join (public seed node over WebSocket, required `numeric_chain_id`, `--genesis` flag). This longer guide covers operations; where they differ, JOIN_NETWORK.md is right.
+
 This guide covers everything you need to know to run a validator on the Nebula Blockchain testnet. (For Render Blueprint multi-validator deployment, see [deployment/render/README.md](../deployment/render/README.md).)
 
 ---
@@ -64,7 +66,7 @@ This guide covers everything you need to know to run a validator on the Nebula B
 - **Optional**: `ansible`, `docker`, `docker-compose` (for advanced deployments)
 
 ### Network
-- Open **TCP 26656** (P2P) — must be publicly reachable
+- **TCP 26656** (P2P): optional. Nodes dial the public seed over WebSocket; opening it lets other nodes dial you too
 - Open **TCP 26657** (RPC) — optional, for querying
 - Open **TCP 8545** (API) — optional, for JSON-RPC
 - Open **TCP 9090** (Metrics) — optional, for Prometheus scraping
@@ -256,10 +258,11 @@ Current values are in `GET /staking`, along with the active epoch set and the un
 # /etc/modular/config.toml
 [network]
 chain_id = "modular-testnet-1"
+numeric_chain_id = 1
 p2p_port = 26656
 rpc_port = 26657
 bootstrap_nodes = [
-    "/dns4/bootstrap.testnet.modular-blockchain.io/tcp/26656"
+    "/dns4/nebula-seed.onrender.com/tcp/443/wss"
 ]
 
 [consensus]

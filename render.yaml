@@ -129,6 +129,64 @@ services:
       - key: ETH_BRIDGE_ADDRESS
         sync: false
 
+  # Public seed node: how nodes OUTSIDE Render join. Render exposes only
+  # HTTP(S) publicly, so this node accepts libp2p over WebSocket on $PORT and
+  # Render terminates TLS on 443. Outside nodes use
+  #   bootstrap_nodes = ["/dns4/nebula-seed.onrender.com/tcp/443/wss"]
+  # (use the service's actual onrender.com hostname). See docs/JOIN_NETWORK.md.
+  - type: web
+    name: nebula-seed
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    dockerCommand: start --config /etc/nebula/render/seed.toml --genesis /etc/nebula/multi-genesis.json
+    plan: starter
+    region: oregon
+    disk:
+      name: seed-data
+      mountPath: /data
+      sizeGB: 10
+    envVars:
+      - key: PORT
+        value: "10000"
+      - key: NODE_NETWORK_P2P_WS_PORT
+        value: "10000"
+      - key: RUST_LOG
+        value: info
+      # Devnet: a deploy that changes genesis or the storage format wipes
+      # this disk's chain data (keys kept) instead of failing to start.
+      # Do NOT set this on mainnet nodes.
+      - key: NODE_STORAGE_RESET_ON_INCOMPATIBLE
+        value: "true"
+      - key: NODE_VALIDATOR_ENABLED
+        value: "false"
+
+  # Template: one more node inside Render (full node, or a new validator).
+  # Uncomment, rename (and the disk), and deploy. It joins over Render's
+  # private network. To run it as a validator: set NODE_VALIDATOR_ENABLED to
+  # "true", upload its key as the Secret File /data/validator_key.json (or let
+  # it generate one and download it from the disk), fund that key's address
+  # and register it from the frontend's Validators > Onboard page.
+  # - type: pserv
+  #   name: nebula-node-5
+  #   runtime: docker
+  #   dockerfilePath: ./Dockerfile
+  #   dockerCommand: start --config /etc/nebula/render/rpc.toml --genesis /etc/nebula/multi-genesis.json
+  #   plan: starter
+  #   region: oregon
+  #   disk:
+  #     name: node5-data
+  #     mountPath: /data
+  #     sizeGB: 10
+  #   envVars:
+  #     - key: RUST_LOG
+  #       value: info
+  #     - key: NODE_STORAGE_RESET_ON_INCOMPATIBLE
+  #       value: "true"
+  #     - key: NODE_VALIDATOR_ENABLED
+  #       value: "false"
+  #     - key: NODE_API_DEV_MODE
+  #       value: "false"
+
   # ETH -> Nebula relayer #1 (signs TokensLocked attestations and submits bridge_mint)
   - type: worker
     name: nebula-relayer-1

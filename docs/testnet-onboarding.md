@@ -16,7 +16,7 @@ Welcome to the Modular Blockchain public testnet! This guide will help you conne
 | RPC Endpoint | `https://rpc.testnet.modular-blockchain.io` |
 | Faucet | `https://faucet.testnet.modular-blockchain.io` |
 | Explorer | `https://explorer.testnet.modular-blockchain.io` |
-| Bootstrap Peer | `/dns4/bootstrap.testnet.modular-blockchain.io/tcp/26656` |
+| Bootstrap Peer | `/dns4/nebula-seed.onrender.com/tcp/443/wss` (see [JOIN_NETWORK.md](JOIN_NETWORK.md)) |
 | Chain Monitor | `https://grafana.testnet.modular-blockchain.io` |
 | Network Status | `https://status.testnet.modular-blockchain.io` |
 

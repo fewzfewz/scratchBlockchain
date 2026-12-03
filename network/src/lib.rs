@@ -690,7 +690,17 @@ impl NetworkService {
                     self.swarm.close_connection(connection_id);
                     return;
                 }
-                if !endpoint.is_dialer() {
+                // Inbound WebSocket peers arrive through the hosting platform's
+                // proxy, so their remote IP is the proxy's: per-IP limits would
+                // cap the whole public entry point at a handful of peers. They
+                // still count toward the established-connection caps (50
+                // incoming).
+                let via_proxy = matches!(
+                    &endpoint,
+                    libp2p::core::ConnectedPoint::Listener { local_addr, .. }
+                        if transport::is_websocket(local_addr)
+                );
+                if !endpoint.is_dialer() && !via_proxy {
                     if let Some(ip) = ip_limits::ip_of(endpoint.get_remote_address()) {
                         if !self.ip_limits.try_add(ip) {
                             debug!("Too many inbound connections from {}; closing", ip);
