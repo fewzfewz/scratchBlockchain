@@ -20,6 +20,11 @@ services:
     envVars:
       - key: RUST_LOG
         value: info
+      # Devnet: a deploy that changes genesis or the storage format wipes
+      # this disk's chain data (keys kept) instead of failing to start.
+      # Do NOT set this on mainnet nodes.
+      - key: NODE_STORAGE_RESET_ON_INCOMPATIBLE
+        value: "true"
       - key: NODE_VALIDATOR_ENABLED
         value: "true"
 
@@ -37,6 +42,11 @@ services:
     envVars:
       - key: RUST_LOG
         value: info
+      # Devnet: a deploy that changes genesis or the storage format wipes
+      # this disk's chain data (keys kept) instead of failing to start.
+      # Do NOT set this on mainnet nodes.
+      - key: NODE_STORAGE_RESET_ON_INCOMPATIBLE
+        value: "true"
       - key: NODE_VALIDATOR_ENABLED
         value: "true"
 
@@ -54,6 +64,11 @@ services:
     envVars:
       - key: RUST_LOG
         value: info
+      # Devnet: a deploy that changes genesis or the storage format wipes
+      # this disk's chain data (keys kept) instead of failing to start.
+      # Do NOT set this on mainnet nodes.
+      - key: NODE_STORAGE_RESET_ON_INCOMPATIBLE
+        value: "true"
       - key: NODE_VALIDATOR_ENABLED
         value: "true"
 
@@ -71,6 +86,11 @@ services:
     envVars:
       - key: RUST_LOG
         value: info
+      # Devnet: a deploy that changes genesis or the storage format wipes
+      # this disk's chain data (keys kept) instead of failing to start.
+      # Do NOT set this on mainnet nodes.
+      - key: NODE_STORAGE_RESET_ON_INCOMPATIBLE
+        value: "true"
       - key: NODE_VALIDATOR_ENABLED
         value: "true"
 
@@ -91,6 +111,11 @@ services:
         value: "8545"
       - key: RUST_LOG
         value: info
+      # Devnet: a deploy that changes genesis or the storage format wipes
+      # this disk's chain data (keys kept) instead of failing to start.
+      # Do NOT set this on mainnet nodes.
+      - key: NODE_STORAGE_RESET_ON_INCOMPATIBLE
+        value: "true"
       - key: NODE_VALIDATOR_ENABLED
         value: "false"
       - key: NODE_API_DEV_MODE

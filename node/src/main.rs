@@ -23,7 +23,7 @@ use libp2p::request_response::{RequestId, ResponseChannel};
 use libp2p::PeerId;
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
@@ -328,6 +328,8 @@ struct Node {
     max_gas_per_block: u64,
     /// Set when our state diverged from a finalized block; the node stops.
     fatal_error: Option<String>,
+    /// Trusted (height, hash) checkpoints; see `node::checkpoints`.
+    checkpoints: node::checkpoints::Checkpoints,
 
     // Consensus
     bft_engine: Arc<Mutex<BftEngine>>,
@@ -403,7 +405,29 @@ impl Node {
         let data_dir = &config.storage.data_dir;
         fs::create_dir_all(data_dir)?;
 
-        let base_store = ChainStore::open(data_dir)?.inner().clone();
+        // The database must hold this genesis and storage format; otherwise
+        // refuse to start, or reset the chain data if the operator opted in
+        // (see `node::data_dir`).
+        let manifest = node::data_dir::Manifest::new(
+            config.network.resolve_chain_id()?,
+            &fs::read(&genesis_path)?,
+        );
+        let allow_reset = std::env::var("NODE_STORAGE_RESET_ON_INCOMPATIBLE")
+            .map(|v| v == "true" || v == "1")
+            .unwrap_or(false);
+        if let node::data_dir::Status::Incompatible(reason) =
+            node::data_dir::prepare(Path::new(data_dir), &manifest, allow_reset)?
+        {
+            tracing::warn!(
+                "🧹 Reset chain data in {} ({}); keys kept, starting from genesis",
+                data_dir,
+                reason
+            );
+        }
+
+        let base_store = ChainStore::open(node::data_dir::db_path(Path::new(data_dir)))?
+            .inner()
+            .clone();
         let staged = Arc::new(StagedStore::new(base_store));
         let kv_store: Arc<dyn storage::KeyValueStore> = staged.clone();
         let chain_store = Arc::new(ChainStore::new(kv_store.clone()));
@@ -503,6 +527,7 @@ impl Node {
             staged.commit(meta)?;
             info!("🌱 Genesis state root {}", hex::encode(root));
         }
+        node::data_dir::write_manifest(Path::new(data_dir), &manifest)?;
         if chain_store.get_state_root()?.is_none() {
             return Err(
                 "Database has no state root (created before Phase 3). Wipe the data directory and restart."
@@ -774,6 +799,29 @@ impl Node {
         );
 
         let max_gas_per_block = config.security.max_gas_per_block;
+
+        // Weak subjectivity: the chain we already hold must contain every
+        // trusted checkpoint we have reached.
+        let checkpoints = config.network.checkpoints()?;
+        checkpoints.check_local(|height| {
+            let Some(data) = chain_store
+                .get_block_by_height(height)
+                .map_err(|e| e.to_string())?
+            else {
+                return Ok(None);
+            };
+            serde_json::from_slice::<Block>(&data)
+                .map(|b| Some(b.hash()))
+                .map_err(|e| format!("stored block {} is unreadable: {}", height, e))
+        })?;
+        if let Some(highest) = checkpoints.highest() {
+            info!(
+                "🧭 {} trusted checkpoint(s); sync must reach height {} before voting",
+                checkpoints.len(),
+                highest
+            );
+        }
+
         let evidence_key = {
             let seed: [u8; 32] = signing_key
                 .to_bytes()
@@ -790,6 +838,7 @@ impl Node {
             chain_id,
             max_gas_per_block,
             fatal_error: None,
+            checkpoints,
             bft_engine,
             finality_gadget,
             block_executor,
@@ -914,6 +963,14 @@ impl Node {
                 // the node; if this fails, do not broadcast.
                 self.persist_bft_state().await?;
                 debug!("Broadcasting vote for round {}", vote.round);
+                self.network_cmd_sender
+                    .send(NetworkCommand::BroadcastConsensusMessage(
+                        ConsensusMessage::Vote(vote),
+                    ))
+                    .await?;
+            }
+
+            BftEvent::RelayVote(vote) => {
                 self.network_cmd_sender
                     .send(NetworkCommand::BroadcastConsensusMessage(
                         ConsensusMessage::Vote(vote),
@@ -1083,8 +1140,7 @@ impl Node {
                         .await
                     {
                         warn!("Could not submit proposal evidence: {}", e);
-                        self.reported_equivocators
-                            .remove(&evidence.first.proposer);
+                        self.reported_equivocators.remove(&evidence.first.proposer);
                     }
                 }
             }
@@ -1327,6 +1383,15 @@ impl Node {
             }
             None => return Err("Block has no commit certificate".into()),
         }
+        if let Some(want) = self.checkpoints.at(block.header.slot) {
+            if *want != block.hash() {
+                return Err(format!(
+                    "block at checkpoint height {} is not the trusted checkpoint",
+                    block.header.slot
+                )
+                .into());
+            }
+        }
         let consensus = EnhancedConsensus::new(validators);
         if let Err(e) = consensus.verify_block(block) {
             warn!("Invalid block: {}", e);
@@ -1473,17 +1538,21 @@ impl Node {
             );
         }
 
+        // Everything below is part of the state transition. A failure here
+        // is a storage error or corrupt state (rule violations by a single
+        // transaction are recorded as failed receipts instead), so it fails
+        // the block: the staged writes are discarded and, for a certified
+        // block, the node halts rather than commit a state root that differs
+        // from the network's. These used to be logged and skipped.
         if !proposer.is_empty() {
-            if let Err(e) = node::governance_store::record_block_stats(
+            node::governance_store::record_block_stats(
                 &self.state_trie,
                 &certifying,
                 block.header.slot,
                 &proposer,
             )
             .await
-            {
-                warn!("Error recording block stats: {}", e);
-            }
+            .map_err(|e| format!("recording block stats: {}", e))?;
         }
 
         let rewards = {
@@ -1520,14 +1589,12 @@ impl Node {
                     receipts[i] = receipt;
                 }
             }
-            Err(e) => warn!("Error applying governance actions: {}", e),
+            Err(e) => return Err(format!("applying governance actions: {}", e).into()),
         }
 
-        if let Err(e) =
-            node::runtime_upgrade_store::apply_at_height(&self.state_trie, block.header.slot).await
-        {
-            warn!("Error applying runtime upgrades: {}", e);
-        }
+        node::runtime_upgrade_store::apply_at_height(&self.state_trie, block.header.slot)
+            .await
+            .map_err(|e| format!("applying runtime upgrades: {}", e))?;
 
         // Base fees were taken from senders and are gone from accounts: 10%
         // funds the treasury, the rest is burned. (This used to credit the
@@ -1542,11 +1609,9 @@ impl Node {
                 to_treasury,
                 fees.tips
             );
-            if let Err(e) =
-                node::governance_store::collect_treasury_fee(&self.state_trie, to_treasury).await
-            {
-                warn!("Treasury fee collection failed: {}", e);
-            }
+            node::governance_store::collect_treasury_fee(&self.state_trie, to_treasury)
+                .await
+                .map_err(|e| format!("treasury fee collection: {}", e))?;
         }
 
         Ok(receipts)
@@ -1812,7 +1877,39 @@ impl Node {
                 );
                 break;
             }
-            if block.header.parent_hash != self.current_tip_hash()? {
+            let tip_hash = self.current_tip_hash()?;
+            match self.checkpoints.check_synced(
+                slot,
+                &block.hash(),
+                &block.header.parent_hash,
+                &tip_hash,
+            ) {
+                node::checkpoints::Verdict::Ok => {}
+                node::checkpoints::Verdict::WrongBlock { height } => {
+                    warn!(
+                        "Sync: {} served a block at checkpoint height {} that is not the trusted one — dropping it",
+                        peer, height
+                    );
+                    let _ = self
+                        .network_cmd_sender
+                        .send(NetworkCommand::DisconnectPeer(peer))
+                        .await;
+                    self.syncing = false;
+                    self.sync_requested = true;
+                    return Ok(());
+                }
+                node::checkpoints::Verdict::LocalFork { height } => {
+                    self.fatal_error = Some(format!(
+                        "the trusted checkpoint block at height {} does not extend our chain: \
+                         the stored chain below it is a fork. Wipe the data directory and resync.",
+                        height
+                    ));
+                    // The main loop stops the node on `fatal_error`.
+                    self.syncing = false;
+                    return Ok(());
+                }
+            }
+            if block.header.parent_hash != tip_hash {
                 warn!(
                     "Sync: block at slot {} has mismatched parent — stopping",
                     slot
@@ -1848,6 +1945,22 @@ impl Node {
         // If the peer sent fewer blocks than the batch size, we've reached the
         // end of its chain. Reset consensus to the synced tip and resume.
         if total_received < SYNC_BATCH_SIZE as usize && advanced > 0 {
+            // A chain that ends before the highest trusted checkpoint is not
+            // the canonical one (or the peer is behind): keep syncing from
+            // someone else instead of voting on it.
+            if let Some(cp) = self.checkpoints.highest().filter(|cp| tip < *cp) {
+                warn!(
+                    "Sync: {}'s chain ends at {}, below the trusted checkpoint {} — trying another peer",
+                    peer, tip, cp
+                );
+                let _ = self
+                    .network_cmd_sender
+                    .send(NetworkCommand::DisconnectPeer(peer))
+                    .await;
+                self.syncing = false;
+                self.sync_requested = true;
+                return Ok(());
+            }
             self.finish_sync(pending_events).await?;
             return Ok(());
         }

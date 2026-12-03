@@ -271,7 +271,13 @@ mod tests {
 
     const BRIDGE: &str = "0x5fbdb2315678afecb367f032d93f642f64180aa3";
 
-    fn log(address: &str, id: u64, token: &str, amount_hex: &str, recipient: &str) -> serde_json::Value {
+    fn log(
+        address: &str,
+        id: u64,
+        token: &str,
+        amount_hex: &str,
+        recipient: &str,
+    ) -> serde_json::Value {
         serde_json::json!({
             "address": address,
             "transactionHash": format!("0x{}", "11".repeat(32)),
@@ -309,9 +315,13 @@ mod tests {
         // Another contract emitting the same event, an ERC20 lock, or a
         // failed transaction is not a lock.
         let other = "0x1111111111111111111111111111111111111111";
-        assert!(parse_eth_locks(&receipt(vec![log(other, 7, &zero, "1", &recip)]), BRIDGE).is_err());
+        assert!(
+            parse_eth_locks(&receipt(vec![log(other, 7, &zero, "1", &recip)]), BRIDGE).is_err()
+        );
         let usdc = format!("0x{:0>64}", "e7f1725e7734ce288f8367e1bb143e90bb3f0512");
-        assert!(parse_eth_locks(&receipt(vec![log(BRIDGE, 7, &usdc, "1", &recip)]), BRIDGE).is_err());
+        assert!(
+            parse_eth_locks(&receipt(vec![log(BRIDGE, 7, &usdc, "1", &recip)]), BRIDGE).is_err()
+        );
         let mut failed = receipt(vec![log(BRIDGE, 7, &zero, "1", &recip)]);
         failed["status"] = serde_json::json!("0x0");
         assert!(parse_eth_locks(&failed, BRIDGE).is_err());

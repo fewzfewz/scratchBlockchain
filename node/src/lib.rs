@@ -1,7 +1,9 @@
 pub mod accounts;
 pub mod block_producer;
 pub mod bridge_mint;
+pub mod checkpoints;
 pub mod circuit_breaker;
+pub mod data_dir;
 pub mod evm_store;
 pub mod faucet;
 pub mod fork_choice;

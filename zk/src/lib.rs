@@ -1,3 +1,10 @@
+//! **NOT FOR PRODUCTION.** By default `ZkProver` "proofs" are SHA-256
+//! hashes that anyone can forge; nothing here is zero-knowledge or sound.
+//! The node does not link this crate
+//! (`node/tests/no_placeholder_crates.rs` enforces it); do not depend on
+//! it for anything that secures value. See H8 in
+//! `MAINNET_AUDIT_REPORT.md`.
+//!
 //! # Zero-Knowledge Proof Module
 //!
 //! This module implements ZK proofs for the blockchain.

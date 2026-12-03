@@ -11,7 +11,11 @@ use storage::{ChainStore, ColumnFamily, StagedStore, STATE_ROOT_KEY};
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let dir = args.get(1).expect("data dir");
-    let base = ChainStore::open(dir).unwrap().inner().clone();
+    // The database lives in {data_dir}/chaindb (see node::data_dir).
+    let base = ChainStore::open(node::data_dir::db_path(std::path::Path::new(dir)))
+        .unwrap()
+        .inner()
+        .clone();
     let staged = StagedStore::new(base.clone());
     let chain = ChainStore::new(base.clone());
 

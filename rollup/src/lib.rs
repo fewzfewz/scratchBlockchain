@@ -1,3 +1,10 @@
+//! **NOT FOR PRODUCTION.** Rollup prototype built on the placeholder `zk`
+//! and `da` crates: its state-transition "verification" proves nothing.
+//! The node does not link this crate
+//! (`node/tests/no_placeholder_crates.rs` enforces it); do not depend on
+//! it for anything that secures value. See H8 in
+//! `MAINNET_AUDIT_REPORT.md`.
+//!
 use anyhow::Result;
 use common::types::{Transaction, Address};
 use execution::EvmExecutor;

@@ -227,4 +227,3 @@ pub(super) struct MevRevealRequest {
     pub(super) secret: String,
     pub(super) commitment: String,
 }
-

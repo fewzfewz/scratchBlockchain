@@ -530,8 +530,11 @@ pub mod rocks {
     /// Configuration for RocksDB
     #[derive(Debug, Clone)]
     pub struct RocksDbConfig {
-        /// Maximum database size in MB (default: 1024)
-        pub max_db_size_mb: usize,
+        /// Cap on the write-ahead log in MB (default: 256). Past it RocksDB
+        /// flushes the column families holding the oldest log. (This was
+        /// `max_db_size_mb` and was passed as the WAL size, which it is
+        /// not: nothing caps the database size.)
+        pub max_wal_size_mb: usize,
         /// Enable compression (default: true)
         pub enable_compression: bool,
         /// Number of threads for background compaction (default: 4)
@@ -545,7 +548,7 @@ pub mod rocks {
     impl Default for RocksDbConfig {
         fn default() -> Self {
             Self {
-                max_db_size_mb: 1024,
+                max_wal_size_mb: 256,
                 enable_compression: true,
                 compaction_threads: 4,
                 write_buffer_size_mb: 64,
@@ -572,7 +575,12 @@ pub mod rocks {
             opts.create_missing_column_families(true);
 
             // Performance tuning
-            opts.set_max_total_wal_size(config.max_db_size_mb as u64 * 1024 * 1024);
+            opts.set_max_total_wal_size(config.max_wal_size_mb as u64 * 1024 * 1024);
+            // Every block is one batch across several column families;
+            // flush them together so a crash never leaves one CF's memtable
+            // flushed without the others' (the WAL then cannot replay it).
+            opts.set_atomic_flush(true);
+            opts.set_paranoid_checks(true);
             opts.set_write_buffer_size(config.write_buffer_size_mb * 1024 * 1024);
             opts.set_max_background_jobs(config.compaction_threads as i32);
 
@@ -711,8 +719,13 @@ pub mod rocks {
                 }
             }
 
+            // Batches carry committed blocks, and the BFT watermark on disk
+            // assumes they survive: fsync the WAL before returning, or a
+            // power loss could drop a block this node already voted past.
+            let mut write_opts = rocksdb::WriteOptions::default();
+            write_opts.set_sync(true);
             self.db
-                .write(rocks_batch)
+                .write_opt(rocks_batch, &write_opts)
                 .map_err(|e| DbError::new(format!("RocksDB write_batch error: {}", e)))?;
 
             let latency = start.elapsed().as_micros() as u64;

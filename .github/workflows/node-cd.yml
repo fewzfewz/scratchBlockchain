@@ -21,6 +21,9 @@ on:
       - "runtime/**"
       - "monitoring/**"
       - "node/**"
+      - "config/**"
+      - "deployment/render/**"
+      - "deployment/local/configs/genesis.json"
       - ".github/workflows/node-cd.yml"
   pull_request:
     branches: [main]
@@ -41,6 +44,9 @@ on:
       - "runtime/**"
       - "monitoring/**"
       - "node/**"
+      - "config/**"
+      - "deployment/render/**"
+      - "deployment/local/configs/genesis.json"
       - ".github/workflows/node-cd.yml"
   workflow_dispatch:
 

@@ -3,7 +3,7 @@
 use execution::evm::{EvmStore, StoredAccount};
 use revm::primitives::{Bytecode, B256, U256};
 use sha2::{Digest, Sha256};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use storage::ChainStore;
 
 const PREFIX_ACCOUNT: &[u8] = b"evm:acc:";
@@ -13,11 +13,40 @@ const PREFIX_CODE: &[u8] = b"evm:cod:";
 /// RocksDB-backed EVM store using the chain state column family.
 pub struct ChainStoreEvmStore {
     chain: Arc<ChainStore>,
+    /// First failed read or write; see `EvmStore::take_error`.
+    error: Mutex<Option<String>>,
 }
 
 impl ChainStoreEvmStore {
     pub fn new(chain: Arc<ChainStore>) -> Self {
-        Self { chain }
+        Self {
+            chain,
+            error: Mutex::new(None),
+        }
+    }
+
+    fn record(&self, what: &str, e: impl std::fmt::Display) {
+        if let Ok(mut slot) = self.error.lock() {
+            slot.get_or_insert_with(|| format!("EVM store {}: {}", what, e));
+        }
+    }
+
+    /// A read: a database error is recorded (failing the block), not
+    /// mistaken for an absent key.
+    fn read(&self, key: &[u8], what: &str) -> Option<Vec<u8>> {
+        match self.chain.get_state(key) {
+            Ok(v) => v,
+            Err(e) => {
+                self.record(what, e);
+                None
+            }
+        }
+    }
+
+    fn write<E: std::fmt::Display>(&self, what: &str, r: Result<(), E>) {
+        if let Err(e) = r {
+            self.record(what, e);
+        }
     }
 
     fn key_account(address: &revm::primitives::Address) -> Vec<u8> {
@@ -79,12 +108,9 @@ impl ChainStoreEvmStore {
 /// EVM transaction — EVM spending never reached the native balance.)
 impl EvmStore for ChainStoreEvmStore {
     fn get_account(&self, address: &revm::primitives::Address) -> Option<StoredAccount> {
-        let native = self.chain.get_state(address.as_slice()).ok().flatten();
+        let native = self.read(address.as_slice(), "read account");
         let evm = self
-            .chain
-            .get_state(&Self::key_account(address))
-            .ok()
-            .flatten()
+            .read(&Self::key_account(address), "read account")
             .and_then(|b| Self::decode_account(&b));
         if native.is_none() && evm.is_none() {
             return None;
@@ -98,10 +124,18 @@ impl EvmStore for ChainStoreEvmStore {
     }
 
     fn put_account(&self, address: revm::primitives::Address, account: StoredAccount) {
-        let balance = u128::try_from(account.balance).unwrap_or(u128::MAX);
-        let _ = crate::accounts::store(&self.chain, address.as_slice(), balance, account.nonce);
+        // Native balances are u128. A larger EVM balance cannot arise from
+        // u128 inputs; if it ever does, fail rather than saturate.
+        let Ok(balance) = u128::try_from(account.balance) else {
+            self.record("write account", "balance exceeds u128");
+            return;
+        };
+        self.write(
+            "write account",
+            crate::accounts::store(&self.chain, address.as_slice(), balance, account.nonce),
+        );
         if account.code_hash.is_some() {
-            let _ = self.chain.put_state(
+            let r = self.chain.put_state(
                 &Self::key_account(&address),
                 &Self::encode_account(&StoredAccount {
                     balance: U256::ZERO,
@@ -109,41 +143,49 @@ impl EvmStore for ChainStoreEvmStore {
                     code_hash: account.code_hash,
                 }),
             );
+            self.write("write code hash", r);
         }
     }
 
     fn get_storage(&self, address: &revm::primitives::Address, slot: &U256) -> Option<U256> {
-        self.chain
-            .get_state(&Self::key_storage(address, slot))
-            .ok()
-            .flatten()
+        self.read(&Self::key_storage(address, slot), "read storage")
             .map(|b| U256::from_le_slice(&b))
     }
 
     fn put_storage(&self, address: revm::primitives::Address, slot: U256, value: U256) {
-        let _ = self
-            .chain
-            .put_state(&Self::key_storage(&address, &slot), value.as_le_slice());
+        let key = Self::key_storage(&address, &slot);
+        // A zero slot reads the same as an absent one: delete it instead of
+        // storing 32 zero bytes forever.
+        let r = if value.is_zero() {
+            self.chain.delete_state(&key)
+        } else {
+            self.chain.put_state(&key, value.as_le_slice())
+        };
+        self.write("write storage", r);
     }
 
     fn get_code(&self, code_hash: &B256) -> Option<Bytecode> {
         use revm::primitives::Bytes;
-        self.chain
-            .get_state(&Self::key_code(code_hash))
-            .ok()
-            .flatten()
+        self.read(&Self::key_code(code_hash), "read code")
             .map(|b| Bytecode::new_raw(Bytes::from(b)))
     }
 
     fn put_code(&self, code_hash: B256, bytecode: Bytecode) {
-        let _ = self
+        let r = self
             .chain
             .put_state(&Self::key_code(&code_hash), bytecode.bytecode.as_ref());
+        self.write("write code", r);
     }
 
     fn delete_account(&self, address: &revm::primitives::Address) {
-        let _ = self.chain.delete_state(&Self::key_account(address));
-        let _ = self.chain.delete_state(address.as_slice());
+        let r = self.chain.delete_state(&Self::key_account(address));
+        self.write("delete account", r);
+        let r = self.chain.delete_state(address.as_slice());
+        self.write("delete account", r);
+    }
+
+    fn take_error(&self) -> Option<String> {
+        self.error.lock().ok().and_then(|mut e| e.take())
     }
 
     fn state_root(&self) -> [u8; 32] {
@@ -191,6 +233,40 @@ mod tests {
         assert_eq!(got.balance, U256::from(1000u64));
         assert_eq!(got.nonce, 2);
         assert_ne!(store.state_root(), [0u8; 32]);
+    }
+
+    #[test]
+    fn zero_storage_is_deleted_and_no_error_recorded() {
+        let chain = Arc::new(ChainStore::new(Arc::new(MemDb::new())));
+        let store = ChainStoreEvmStore::new(chain.clone());
+        let addr = Address::from_slice(&[2u8; 20]);
+        let slot = U256::from(7u64);
+        store.put_storage(addr, slot, U256::from(5u64));
+        assert_eq!(store.get_storage(&addr, &slot), Some(U256::from(5u64)));
+        store.put_storage(addr, slot, U256::ZERO);
+        assert_eq!(store.get_storage(&addr, &slot), None);
+        assert!(chain
+            .get_state(&ChainStoreEvmStore::key_storage(&addr, &slot))
+            .unwrap()
+            .is_none());
+        assert!(store.take_error().is_none());
+    }
+
+    #[test]
+    fn oversized_balance_is_an_error_not_saturated() {
+        let chain = Arc::new(ChainStore::new(Arc::new(MemDb::new())));
+        let store = ChainStoreEvmStore::new(chain);
+        let addr = Address::from_slice(&[3u8; 20]);
+        store.put_account(
+            addr,
+            StoredAccount {
+                balance: U256::MAX,
+                nonce: 0,
+                code_hash: None,
+            },
+        );
+        assert!(store.take_error().is_some());
+        assert!(store.take_error().is_none(), "taken once");
     }
 
     #[test]

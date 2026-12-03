@@ -47,7 +47,11 @@ impl Default for TimeoutConfig {
 
 #[derive(Debug)]
 pub enum BftEvent {
+    /// A vote we just signed: persist the safety state, then broadcast.
     BroadcastVote(Vote),
+    /// Someone's already-signed vote to send again (a proof of lock); no
+    /// state to persist.
+    RelayVote(Vote),
     BroadcastProposal(Proposal),
     /// Block finalized by BFT quorum, plus the proposer's ed25519 public key.
     /// `block.commit` carries the +2/3 precommits (commit certificate).
@@ -77,7 +81,7 @@ pub enum BftEvent {
 enum Recorded {
     New,
     Known,
-    Equivocation(ProposalEquivocationEvidence),
+    Equivocation(Box<ProposalEquivocationEvidence>),
     Ignored,
 }
 
@@ -111,6 +115,13 @@ pub struct BftEngine {
     own_proposal: Option<Proposal>,
 
     votes: HashMap<(u64, Step), HashMap<Vec<u8>, Vote>>,
+    /// A second, conflicting vote per (round, step, voter), from validators
+    /// that double-signed. It counts toward its own block's tally, as in
+    /// Tendermint: an equivocator may have shown different votes to
+    /// different nodes, and a node must still be able to verify a proof of
+    /// lock (or commit) that includes the vote it did not see first. Safe
+    /// with less than 1/3 Byzantine stake; bounded to one per voter.
+    conflicting_votes: HashMap<(u64, Step), HashMap<Vec<u8>, Vote>>,
     max_votes_per_round: usize,
 
     /// Authentic proposals of this height, by block hash: where the block of
@@ -156,6 +167,7 @@ impl BftEngine {
             proposal: None,
             own_proposal: None,
             votes: HashMap::new(),
+            conflicting_votes: HashMap::new(),
             max_votes_per_round: 1000,
             proposals_by_hash: HashMap::new(),
             round_proposals: HashMap::new(),
@@ -295,7 +307,7 @@ impl BftEngine {
                 );
                 // The block is kept (the network may lock on it), but we act
                 // on the first proposal of the round only.
-                events.push(BftEvent::ProposalEquivocation(evidence));
+                events.push(BftEvent::ProposalEquivocation(*evidence));
             }
         }
 
@@ -327,7 +339,7 @@ impl BftEngine {
             .entry(proposal.block.hash())
             .or_insert_with(|| proposal.clone());
         match evidence {
-            Some(evidence) => Recorded::Equivocation(evidence),
+            Some(evidence) => Recorded::Equivocation(Box::new(evidence)),
             None => Recorded::New,
         }
     }
@@ -505,6 +517,12 @@ impl BftEngine {
 
         if let Some(existing) = round_votes.get(&vote.voter) {
             if existing.block_hash != vote.block_hash {
+                let first = existing.clone();
+                self.conflicting_votes
+                    .entry((vote.round, vote.step))
+                    .or_default()
+                    .entry(vote.voter.clone())
+                    .or_insert_with(|| vote.clone());
                 tracing::warn!(
                     "Equivocation by {} at height={} round={} step={:?}",
                     hex::encode(&vote.voter[..vote.voter.len().min(6)]),
@@ -513,7 +531,7 @@ impl BftEngine {
                     vote.step
                 );
                 return Some(DoubleSignEvidence {
-                    first: existing.clone(),
+                    first,
                     second: vote,
                 });
             }
@@ -595,10 +613,12 @@ impl BftEngine {
             .map(|(round, _)| *round)
             .collect();
         rounds.sort_unstable();
-        rounds.into_iter().find_map(|round| match self.has_quorum(round, Step::Precommit) {
-            Some(Some(hash)) => Some((round, hash)),
-            _ => None,
-        })
+        rounds
+            .into_iter()
+            .find_map(|round| match self.has_quorum(round, Step::Precommit) {
+                Some(Some(hash)) => Some((round, hash)),
+                _ => None,
+            })
     }
 
     /// Finalize `hash` (decided in `round`) and move to the next height, or
@@ -623,6 +643,7 @@ impl BftEngine {
         self.valid_block = None;
         self.polka_round = None;
         self.votes.clear();
+        self.conflicting_votes.clear();
         self.proposals_by_hash.clear();
         self.round_proposals.clear();
         // The new height needs its own propose timeout: if its round-0
@@ -637,14 +658,12 @@ impl BftEngine {
         let mut precommits: Vec<Vote> = self
             .votes
             .get(&(round, Step::Precommit))
-            .map(|votes| {
-                votes
-                    .values()
-                    .filter(|v| v.block_hash == Some(hash))
-                    .cloned()
-                    .collect()
-            })
-            .unwrap_or_default();
+            .into_iter()
+            .chain(self.conflicting_votes.get(&(round, Step::Precommit)))
+            .flat_map(|votes| votes.values())
+            .filter(|v| v.block_hash == Some(hash))
+            .cloned()
+            .collect();
         precommits.sort_by(|a, b| a.voter.cmp(&b.voter));
         CommitCertificate {
             height: self.height,
@@ -660,9 +679,15 @@ impl BftEngine {
 
     fn has_quorum(&self, round: u64, step: Step) -> Option<Option<Hash>> {
         let votes = self.votes.get(&(round, step))?;
+        let conflicting = self.conflicting_votes.get(&(round, step));
 
+        // Each voter counts once per block: a double-signer's two votes are
+        // for different blocks, so they land in different tallies.
         let mut counts: HashMap<Option<Hash>, u128> = HashMap::new();
-        for vote in votes.values() {
+        for vote in votes
+            .values()
+            .chain(conflicting.into_iter().flat_map(|c| c.values()))
+        {
             let stake = self
                 .validators
                 .get(&vote.voter)
@@ -847,6 +872,7 @@ impl BftEngine {
         self.proposal = None;
         self.own_proposal = None;
         self.votes.clear();
+        self.conflicting_votes.clear();
         self.proposals_by_hash.clear();
         self.round_proposals.clear();
         self.polka_round = None;
@@ -859,17 +885,37 @@ impl BftEngine {
     /// Re-broadcast our current proposal if we are still at the height/round it
     /// was created for. This lets peers that entered the height/round late (and
     /// therefore missed the original broadcast) still receive it and vote.
+    ///
+    /// A re-proposal (`valid_round` set) also re-sends its proof of lock: the
+    /// prevotes for it in `valid_round`. Gossip delivers each message once, so
+    /// a validator that missed them (e.g. across a partition) would otherwise
+    /// never prevote the re-proposal, while validators locked on it never
+    /// prevote anything else — a permanent split.
     pub fn re_propose(&mut self) -> Vec<BftEvent> {
-        match &self.own_proposal {
-            Some(proposal)
-                if proposal.height == self.height
-                    && proposal.round == self.round
-                    && self.step != Step::Commit =>
-            {
-                vec![BftEvent::BroadcastProposal(proposal.clone())]
-            }
-            _ => vec![],
+        let Some(proposal) = self.own_proposal.as_ref() else {
+            return vec![];
+        };
+        if proposal.height != self.height
+            || proposal.round != self.round
+            || self.step == Step::Commit
+        {
+            return vec![];
         }
+        let mut events = vec![BftEvent::BroadcastProposal(proposal.clone())];
+        if let Some(vr) = proposal.valid_round {
+            let hash = proposal.block.hash();
+            events.extend(
+                self.votes
+                    .get(&(vr, Step::Prevote))
+                    .into_iter()
+                    .chain(self.conflicting_votes.get(&(vr, Step::Prevote)))
+                    .flat_map(|votes| votes.values())
+                    .filter(|v| v.block_hash == Some(hash))
+                    .cloned()
+                    .map(BftEvent::RelayVote),
+            );
+        }
+        events
     }
 }
 
@@ -1397,8 +1443,13 @@ mod tests {
         for i in others(me) {
             engine.handle_vote(vals[i].vote(1, 1, Step::Prevote, Some(b.hash())));
         }
-        let events =
-            engine.handle_proposal(proposal_with_valid_round(&vals[p], 1, 2, b.clone(), Some(1)));
+        let events = engine.handle_proposal(proposal_with_valid_round(
+            &vals[p],
+            1,
+            2,
+            b.clone(),
+            Some(1),
+        ));
         assert_eq!(prevoted(&events), Some(Some(b.hash())));
     }
 
@@ -1412,8 +1463,13 @@ mod tests {
         let mut engine = engine_for(&vals, &infos, me);
         let b = make_block(2);
         engine.start_round(2);
-        let events =
-            engine.handle_proposal(proposal_with_valid_round(&vals[p], 1, 2, b.clone(), Some(1)));
+        let events = engine.handle_proposal(proposal_with_valid_round(
+            &vals[p],
+            1,
+            2,
+            b.clone(),
+            Some(1),
+        ));
         assert_eq!(prevoted(&events), None, "no proof of lock yet");
         let mut all = Vec::new();
         for i in others(me) {
@@ -1435,8 +1491,7 @@ mod tests {
         for i in others(me) {
             engine.handle_vote(vals[i].vote(1, 0, Step::Prevote, Some(b.hash())));
         }
-        let events =
-            engine.handle_proposal(proposal_with_valid_round(&vals[p], 1, 2, b, Some(0)));
+        let events = engine.handle_proposal(proposal_with_valid_round(&vals[p], 1, 2, b, Some(0)));
         assert_eq!(prevoted(&events), Some(None));
     }
 

@@ -37,8 +37,12 @@ use crate::governance_store::{
 
 /// Blocks per epoch; validator-set changes take effect at the next multiple.
 pub const EPOCH_BLOCKS: u64 = 20;
-/// Blocks before unbonded stake is returned.
-pub const UNBONDING_BLOCKS: u64 = 100;
+/// Blocks before unbonded stake is returned, and the oldest evidence that
+/// can still be slashed: 7 days at 3 s blocks. It bounds how old a trusted
+/// checkpoint may be (`node::checkpoints`): a validator that unbonded is no
+/// longer slashable, so its old keys could sign an alternative history at
+/// no cost. (It was 100 blocks, about 5 minutes.)
+pub const UNBONDING_BLOCKS: u64 = 201_600;
 /// Blocks a jailed validator must wait before `unjail`.
 pub const JAIL_BLOCKS: u64 = 50;
 /// Consecutive missed proposer turns that get a validator jailed.

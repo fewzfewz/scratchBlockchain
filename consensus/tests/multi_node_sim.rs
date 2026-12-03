@@ -169,7 +169,9 @@ impl Sim {
     fn handle_events(&mut self, i: usize, events: Vec<BftEvent>) {
         for event in events {
             match event {
-                BftEvent::BroadcastVote(v) => self.broadcast(i, ConsensusMessage::Vote(v)),
+                BftEvent::BroadcastVote(v) | BftEvent::RelayVote(v) => {
+                    self.broadcast(i, ConsensusMessage::Vote(v))
+                }
                 BftEvent::BroadcastProposal(p) => self.broadcast(i, ConsensusMessage::Proposal(p)),
                 BftEvent::FinalizeBlock(block, _) => {
                     let cert = block.commit.as_ref().expect("finalized block has a cert");
@@ -489,7 +491,10 @@ fn equivocating_validator_cannot_fork_and_is_caught() {
             // Byzantine proposer.
             for e in &sim.nodes[i].proposal_evidence {
                 assert!(e.is_valid(), "seed {seed}: invalid proposal evidence");
-                assert_eq!(e.first.proposer, byz_pk, "evidence against an honest proposer");
+                assert_eq!(
+                    e.first.proposer, byz_pk,
+                    "evidence against an honest proposer"
+                );
             }
         }
     }

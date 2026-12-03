@@ -70,7 +70,7 @@ Receipts are keyed only by the transaction hash. `validate_block` does not rejec
 - Gossipsub runs without peer scoring. The libp2p identity is regenerated on every start, so bootstrap `/p2p/<id>` addresses break and bans don't persist. Kademlia uses defaults. There are no per-IP or subnet caps.
 - **Fix:** give the gossip validator a snapshot of the validator set and `Reject` non-validator votes and proposals from non-proposers. Enable `peer_score_params` with topic scores. Persist the node key. Add per-IP and subnet connection limits. Document a sentry-node topology for validators.
 
-**H3 status (written, not compiled):**
+**H3 status (done; tests pass):**
 - Done:
   - The libp2p key is persisted at `<data_dir>/node_key` (0600). A corrupt file is a startup error.
   - Gossipsub peer scoring is on: each invalid message costs -50·n², positive credit is capped at 50, and more than 4 peers behind one IP are penalized. The node's reputation is fed in as the application score.
@@ -88,7 +88,7 @@ Receipts are keyed only by the transaction hash. `validate_block` does not rejec
 `handle_block_request` reads and JSON-decodes up to 16 MB of blocks synchronously inside the same `select!` loop that drives BFT timeouts. Inbound requests are not rate-limited. `start_height + limit - 1` underflows when `limit = 0`. A peer that spams requests makes the validator miss rounds.
 - **Fix:** serve sync from a separate task using a read-only snapshot. Rate-limit per peer, clamp `limit` to `1..=SYNC_BATCH_SIZE`, and return the stored raw bytes without re-decoding.
 
-**H4 status (written, not compiled):**
+**H4 status (done; tests pass):**
 - Done:
   - Sync is served from a spawned task with a blocking read (Phase A), and `limit` is clamped.
   - Inbound block requests are rate-limited per peer (5/s, burst 10). Excess requests are dropped and lightly penalized.
@@ -112,6 +112,10 @@ Proposer equivocation (several signed proposals in one round) is not turned into
 ### H8 — "Modular" components are stubs (`da/`, `zk/`, `rollup/`)
 `KzgCommitment` is SHA-256 Merkle, `ZkProver::verify` compares SHA-256 hashes (anyone can forge it), and DA sampling is not connected. Anything that trusts `verify_state_transition` is trivially bypassed. **Fix:** remove these crates from the mainnet build or put them behind a feature flag, and stop advertising them. Integrating real DA is a separate project.
 
+**H8 status (done):**
+- The node binary does not link `da`, `zk` or `rollup`. The test `node/tests/no_placeholder_crates.rs` walks the `Cargo.lock` graph from `node` and fails if any of them appears.
+- Each of those crates now opens with a NOT FOR PRODUCTION banner, and the frontend docs no longer claim pluggable data availability.
+
 ### H9 — Bridge trust model (`interop/contracts/Bridge.sol`, `node/src/bridge_mint.rs`, `node/src/rpc/bridge.rs`)
 - **Owner can drain the bridge:** `addRelayer`/`updateRequiredSignatures` are `onlyOwner` with no timelock. One compromised owner key can add its own relayers and unlock everything.
 - `MessageLib.hash` omits `address(this)`, so signatures replay across redeployments that share the same chain pair.
@@ -120,7 +124,11 @@ Proposer equivocation (several signed proposals in one round) is not turned into
 - The Nebula→ETH unlock uses an admin-token queue held in node memory, not consensus. `req.eth_recipient` overrides the recipient (`rpc/bridge.rs:422`), and `req.eth_rpc_url` makes the node fetch a URL the caller chooses (admin-only SSRF).
 - **Fix:** owner → Gnosis Safe plus a 48h timelock, with a separate pause guardian. Hash `address(this)` and `block.chainid`. Use balance-delta accounting. Dedupe by `(txHash, logIndex)` or `messageId`. Add rate limits and caps on both sides. Allow relayer rotation through governance. Make unlock a consensus-recorded burn whose recipient comes from the signed transaction, with relayer ECDSA attestations, mirroring the mint flow.
 
-**H9 status (written; contract tests pass, Rust not compiled):**
+**H7 follow-up (found by the multi-node simulations once compiled):**
+- **Proof of lock is re-sent.** Gossip delivers each message once, so after a partition, validators that missed a round's prevotes never accepted the re-proposal, while the locked validators accepted nothing else. The heights stalled for good. `re_propose` now also relays the prevotes for its `valid_round` (`BftEvent::RelayVote`, not persisted).
+- **A double-signer's second vote now counts.** Only the first vote per validator was counted, so a Byzantine validator that showed different prevotes to different nodes could make a valid proof of lock impossible to verify. Each double-signer's second vote is now kept, one per (round, step, validator), and counts toward its own block's tally, as in Tendermint.
+
+**H9 status (done; Hardhat and Rust tests pass):**
 - `Bridge.sol`:
   - Relayer, threshold, token, guardian, limit-raise and ownership changes go through a 48h timelock: schedule the exact calldata, then call. The guardian can cancel a scheduled call, pause, and lower limits. Only the owner (meant to be a Safe) can unpause. `Ownable2Step`; renouncing ownership is disabled.
   - The unlock hash binds `address(this)`, `block.chainid` and a domain tag.
@@ -153,6 +161,16 @@ With 18 decimals, the maximum transfer is about 18.44 tokens per transaction, wh
 ### H12 — No weak subjectivity or state sync
 New nodes replay from genesis, and sync trusts whatever chain carries valid certificates from keys that may have unbonded long ago. That leaves room for long-range attacks. **Fix:** a trusted checkpoint `(height, hash)` in config, state-sync snapshots, and an unbonding period longer than the trusting period.
 
+**H12 status (done; tests pass):**
+- **Trusted checkpoints:** `network.trusted_checkpoints = [{ height, hash }]`, or the env var `NODE_NETWORK_TRUSTED_CHECKPOINTS="h:0xhash,…"`. A malformed value refuses to start.
+- **Startup check:** if the stored block at a checkpoint height differs, the node refuses to start.
+- **Sync checks:**
+  - A peer serving a different block at a checkpoint height is disconnected.
+  - If the trusted block doesn't extend the local chain, the local chain is a fork: the node stops with a fatal error (wipe and resync).
+  - The node won't leave sync, and so won't vote, while below the highest checkpoint.
+- **Unbonding period:** `UNBONDING_BLOCKS` went from 100 blocks (about 5 minutes) to 201,600 (7 days at 3 s), which is also the maximum evidence age. Checkpoints must be newer than this.
+- **Still open:** state-sync snapshots. New nodes still replay from genesis.
+
 ---
 
 ## 3. Medium & Low
@@ -169,6 +187,21 @@ New nodes replay from genesis, and sync trusts whatever chain carries valid cert
 - Metrics are gauges only. Add histograms for apply, validate and produce time, rounds per height, vote latency, and proposal rejections by reason. `validator_stake_total` is `u64` and truncates `u128` stake. There are no tracing spans or OpenTelemetry.
 - `common/src/merkle.rs` has no leaf/node domain separation and duplicates the last leaf (the CVE-2012-2459 pattern). It isn't used for blocks today; delete it or fix it.
 - Consensus messages are rate-limited per *relaying* peer, so honest relays get dropped under load. Rate-limit per validator key instead.
+
+**Medium status, first batch (done; tests pass):**
+- **EVM store:** read and write errors are recorded, and the block executor fails the block after any transaction that hit one. The staged writes are discarded, and the node halts on a certified block. Balances above `u128` are an error, no longer saturated. Zero storage slots are deleted. Tests: `zero_storage_is_deleted…` and `oversized_balance_is_an_error…`.
+- **Governance, staking stats, runtime upgrades and treasury:** errors fail the block instead of being logged. Corrupt governance or runtime state is an error; it used to be silently reseeded.
+- **Signatures:** `crypto::verify_signature`, which covers votes, proposals, certificates and evidence, plus the transaction and legacy consensus checks now use `verify_strict`. Test: `small_order_key_signatures_are_rejected`. `verify_batch` is documented as sequential.
+- **Low:** removed 179 lines of commented-out code from `crypto.rs`.
+
+**Medium status, storage (done; tests pass):**
+- **Durable block writes:** RocksDB batches, which carry every block commit, are written with `sync=true`. The database also uses `atomic_flush` across column families and `paranoid_checks`. The WAL cap is a real 256 MB `max_wal_size_mb`; the old `max_db_size_mb` was being misused as the WAL size.
+- **State pruning:** native state is flat (latest values only), and orphaned trie nodes are already garbage-collected after block pruning. Historical state is not kept, so there is nothing more to prune.
+- **Data-directory compatibility** (`node/src/data_dir.rs`):
+  - The chain database now lives in `{data_dir}/chaindb`.
+  - `chain_manifest.json` records the storage format, chain ID and genesis hash. A mismatch, or the old layout, refuses to start.
+  - With `NODE_STORAGE_RESET_ON_INCOMPATIBLE=true`, set on the Render devnet services only, the node instead deletes the chain data and BFT state and starts from the new genesis. Keys are kept.
+  - The new CI job `storage-format.yml` fails if files that define the on-disk format change without a `STORAGE_FORMAT` bump.
 
 **Low**
 - `GenesisValidator.commission_rate: f64`. The doc comment says the transport is mplex, but it is yamux. 150 lines of commented-out code in `crypto.rs`. The timeout poll runs every 1 ms. `lockedTokens` is never decremented. `BlockProducer.validator_address` is dead code. The docs (`FEATURES*.md`, `CAPABILITIES.md`) claim more than the code delivers.
@@ -223,7 +256,7 @@ Phase A covers the cheap, isolated, highest-value fixes. **Status: all six are w
 
 **Decisions:** **WASM removed** (H2 closed): executor, `wasmtime`, registry, `/deploy_wasm`, `/call_wasm`, `/wasm/contracts`, frontend page; the pool rejects `WASM:` payloads. **Consensus: keep the custom BFT engine and fix H7** (`valid_round`/POL rules, proposal-equivocation evidence, multi-node tests) rather than migrate to CometBFT.
 
-**H7 (written, not compiled):** proposals carry `valid_round` (signed, `NEBULA_PROPOSAL_V3`). The engine follows Algorithm 1: the proposer re-proposes its valid block with its POL round (lines 14-19); a fresh proposal is prevoted unless locked elsewhere (22); a re-proposal waits for +2/3 prevotes in `valid_round` and is prevoted unless locked after it (28); a polka locks and precommits in the prevote step and always updates the valid block (36); a nil polka precommits nil (44); +2/3 precommits in any round of the height decide (49); past-round votes and proposals are kept. Without the polka'd block it precommits nil. At most 2 proposals per round are kept (no more 512-entry `clear()`), and a second one yields `ProposalEquivocationEvidence` (signed headers only), slashed on chain via the `proposal_evidence` staking action. Timeouts are still scheduled on entering a step (not after +2/3 of any vote, as in the paper): a liveness-only difference. Still open: model checking against the Quint/TLA+ spec.
+**H7 (done; unit tests and multi-node simulations pass):** proposals carry `valid_round` (signed, `NEBULA_PROPOSAL_V3`). The engine follows Algorithm 1: the proposer re-proposes its valid block with its POL round (lines 14-19); a fresh proposal is prevoted unless locked elsewhere (22); a re-proposal waits for +2/3 prevotes in `valid_round` and is prevoted unless locked after it (28); a polka locks and precommits in the prevote step and always updates the valid block (36); a nil polka precommits nil (44); +2/3 precommits in any round of the height decide (49); past-round votes and proposals are kept. Without the polka'd block it precommits nil. At most 2 proposals per round are kept (no more 512-entry `clear()`), and a second one yields `ProposalEquivocationEvidence` (signed headers only), slashed on chain via the `proposal_evidence` staking action. Timeouts are still scheduled on entering a step (not after +2/3 of any vote, as in the paper): a liveness-only difference. Still open: model checking against the Quint/TLA+ spec.
 
 Phase B changes the protocol format: `u128` value, header timestamp, the fee/gas model, the EVM block env. It needs design sign-off.
 

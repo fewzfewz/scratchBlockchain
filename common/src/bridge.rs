@@ -399,7 +399,10 @@ mod tests {
         assert!(verify_attestation(&config, 2, &good, &lock).is_err());
         let more = EthLock { amount: 8, ..lock };
         assert!(verify_attestation(&config, 1, &good, &more).is_err());
-        let other_id = EthLock { message_id: 4, ..lock };
+        let other_id = EthLock {
+            message_id: 4,
+            ..lock
+        };
         assert!(verify_attestation(&config, 1, &good, &other_id).is_err());
         // Another deployment of the contract: refused.
         let mut moved = config.clone();

@@ -1,3 +1,10 @@
+//! **NOT FOR PRODUCTION.** Data availability placeholder: `KzgCommitment`
+//! is a SHA-256 Merkle root, not a KZG commitment, and sampling is not
+//! connected to any network. The node does not link this crate
+//! (`node/tests/no_placeholder_crates.rs` enforces it); do not depend on
+//! it for anything that secures value. See H8 in
+//! `MAINNET_AUDIT_REPORT.md`.
+//!
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
