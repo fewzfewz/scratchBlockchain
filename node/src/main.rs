@@ -712,8 +712,11 @@ impl Node {
         // 13. Initialize Network
         // ================================================================
         let peer_store_path = format!("{}/peers.json", data_dir);
-        let (network, network_cmd_sender, network_event_receiver) =
-            NetworkService::new(config.network.bootstrap_nodes.clone(), &peer_store_path)?;
+        let (network, network_cmd_sender, network_event_receiver) = NetworkService::with_max_peers(
+            config.network.bootstrap_nodes.clone(),
+            &peer_store_path,
+            config.network.max_peers,
+        )?;
         let network_cmd_sender = Arc::new(network_cmd_sender);
 
         // Start listening
@@ -911,7 +914,10 @@ impl Node {
             engine.start_round(current_round)
         };
 
-        let mut consensus_interval = interval(Duration::from_millis(1));
+        // Timeouts are seconds long; 10 ms granularity is plenty (1 ms
+        // locked the engine a thousand times a second for nothing).
+        let mut consensus_interval = interval(Duration::from_millis(10));
+        consensus_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut metrics_interval = interval(Duration::from_secs(5));
         let mut sync_interval = interval(Duration::from_secs(5));
         let mut repropose_interval = interval(Duration::from_secs(1));
@@ -1079,6 +1085,9 @@ impl Node {
                     let produce_started = Instant::now();
                     match producer.produce_block().await {
                         Ok(block) => {
+                            self.metrics
+                                .block_produce_seconds
+                                .observe(produce_started.elapsed().as_secs_f64());
                             if !block.extrinsics.is_empty() {
                                 info!(
                                     "⏱️ Built block with {} txs in {} ms",
@@ -1539,6 +1548,12 @@ impl Node {
 
         self.metrics.record_block();
         self.metrics.update_finalized_height(block.header.slot);
+        self.metrics
+            .block_apply_seconds
+            .observe(started.elapsed().as_secs_f64());
+        if let Some(cert) = &block.commit {
+            self.metrics.block_commit_round.observe(cert.round as f64);
+        }
         self.stats.record_block(block.extrinsics.len());
         Ok(receipts)
     }
@@ -2140,7 +2155,7 @@ impl Node {
             .map(|v| v.stake)
             .fold(0u128, |acc, s| acc.saturating_add(s));
         self.metrics
-            .update_validator_set(validators.len(), stake_total as u64);
+            .update_validator_set(validators.len(), stake_total);
 
         // Network stats (peer count, connection count, gossip bytes)
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();

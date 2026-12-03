@@ -231,6 +231,14 @@ New nodes replay from genesis, and sync trusts whatever chain carries valid cert
 - **Migration:** `STORAGE_FORMAT` is now 3, so nodes running with `NODE_STORAGE_RESET_ON_INCOMPATIBLE` reset automatically on deploy.
 - **Receipts:** still stored as JSON (low volume).
 
+**Medium status, final batch (done; tests pass). All Medium items are now closed.**
+- **Consensus rate limit per validator key:** each validator key gets 50 messages/s with a burst of 100 (`network::rate_limiter::SignerLimiter`). The budget is charged only after the signature verifies, so forged messages cannot spend a real validator's budget. Validator-set membership is checked before the signature (cheapest first). The per-relaying-peer limit is now just a flood backstop at 1,000/s. Idle rate-limit buckets were never cleaned up; they are now purged every 15 s.
+- **`max_peers` takes effect:** `network.max_peers` (validated as 1–10,000) sets the established-connection cap; it used to be hardcoded to 50. The seed node uses 200.
+- **Metrics:** added histograms `blockchain_block_apply_seconds`, `blockchain_block_produce_seconds` and `blockchain_block_commit_round` (rounds > 0 mean timeouts). `validator_stake_total` is now u128 and is no longer truncated. Still open: vote latency, rejection reasons by type, and tracing spans/OpenTelemetry.
+- **`common/src/merkle.rs`:** fixed rather than deleted (the legacy `StateStore` uses it). It now follows RFC 6962: leaf and node hashes are domain-separated, and an odd last node is promoted instead of duplicated (CVE-2012-2459). Proofs commit to `leaf_count`, and the verifier recomputes sibling sides itself. The unsound `MultiProof` was removed. Tests cover every size up to 17, duplicated-leaf collisions, and internal-node forgery.
+
+**Low status:** the yamux comment is fixed, the commented-out code in `crypto.rs` is gone, and the timeout poll is now 10 ms. Still open: `commission_rate: f64` (changing it changes the genesis format, so do it with the H10 format freeze), `lockedTokens`, the dead field `validator_address`, and docs that overclaim.
+
 **Low**
 - `GenesisValidator.commission_rate: f64`. The doc comment says the transport is mplex, but it is yamux. 150 lines of commented-out code in `crypto.rs`. The timeout poll runs every 1 ms. `lockedTokens` is never decremented. `BlockProducer.validator_address` is dead code. The docs (`FEATURES*.md`, `CAPABILITIES.md`) claim more than the code delivers.
 

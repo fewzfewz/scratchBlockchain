@@ -17,6 +17,9 @@ bootstrap_nodes = [
   "/dns4/nebula-validator-3/tcp/26656",
   "/dns4/nebula-validator-4/tcp/26656"
 ]
+# Established connections per direction. The seed is every outside node's
+# entry point, so it allows more than the default 50.
+max_peers = 200
 
 [consensus]
 block_time_ms = 3000

@@ -21,7 +21,10 @@ impl Default for RateLimitConfig {
         Self {
             transactions_per_second: 2_000,
             block_requests_per_second: 5,
-            consensus_msgs_per_second: 100,
+            // Per *relaying* peer: only a flood backstop. A relay forwards
+            // every validator's messages, so a tight cap here dropped honest
+            // votes; the real budget is per validator (`SignerLimiter`).
+            consensus_msgs_per_second: 1_000,
             ban_duration_secs: 300, // 5 minutes
         }
     }
@@ -270,6 +273,44 @@ impl RateLimiter {
     }
 }
 
+/// Consensus messages allowed per validator key, per second (and twice that
+/// as a burst). A validator legitimately signs a proposal (rebroadcast about
+/// once a second), a prevote and a precommit per round, and relays proofs of
+/// lock signed by others (counted against their keys).
+pub const CONSENSUS_MSGS_PER_VALIDATOR: u32 = 50;
+
+/// Token buckets keyed by the *signer* of a message, not the peer relaying
+/// it. Charge only after the signature verified: otherwise anyone could
+/// drain a real validator's budget with forged messages in its name.
+pub struct SignerLimiter {
+    buckets: HashMap<Vec<u8>, TokenBucket>,
+    per_second: u32,
+}
+
+impl SignerLimiter {
+    pub fn new(per_second: u32) -> Self {
+        Self {
+            buckets: HashMap::new(),
+            per_second,
+        }
+    }
+
+    /// Consume one message from `signer`'s budget; `false` if exhausted.
+    pub fn check(&mut self, signer: &[u8]) -> bool {
+        let per_second = self.per_second;
+        self.buckets
+            .entry(signer.to_vec())
+            .or_insert_with(|| TokenBucket::new(per_second * 2, per_second))
+            .try_consume(1.0)
+    }
+
+    /// Drop buckets idle for 5 minutes (signers that left the set).
+    pub fn cleanup(&mut self) {
+        let max_idle = Duration::from_secs(300);
+        self.buckets.retain(|_, b| !b.is_stale(max_idle));
+    }
+}
+
 /// Statistics about rate limiting
 #[derive(Debug, Clone)]
 pub struct RateLimiterStats {
@@ -282,6 +323,16 @@ pub struct RateLimiterStats {
 mod tests {
     use super::*;
     use std::thread;
+
+    #[test]
+    fn signer_budget_is_per_key() {
+        let mut limiter = SignerLimiter::new(5);
+        // Burst of 2x the rate, then refused.
+        assert!((0..10).all(|_| limiter.check(b"validator-a")));
+        assert!(!limiter.check(b"validator-a"));
+        // Another validator is unaffected by a's spam.
+        assert!(limiter.check(b"validator-b"));
+    }
 
     #[test]
     fn test_token_bucket_basic() {

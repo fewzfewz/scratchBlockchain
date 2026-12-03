@@ -547,6 +547,9 @@ impl NodeConfig {
             anyhow::bail!("Invalid P2P port: {}", self.network.p2p_port);
         }
 
+        if self.network.max_peers == 0 || self.network.max_peers > 10_000 {
+            anyhow::bail!("network.max_peers must be between 1 and 10000");
+        }
         if self.network.p2p_ws_port == Some(0) {
             anyhow::bail!("Invalid P2P WebSocket port (NODE_NETWORK_P2P_WS_PORT)");
         }

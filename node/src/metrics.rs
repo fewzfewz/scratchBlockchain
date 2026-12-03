@@ -1,6 +1,58 @@
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// A Prometheus histogram with fixed upper bounds (cumulative on export).
+pub struct Histogram {
+    bounds: &'static [f64],
+    /// One count per bound, plus the `+Inf` bucket.
+    counts: Vec<AtomicU64>,
+    /// Sum of observations, in micro-units, so it fits an atomic integer.
+    sum_micros: AtomicU64,
+}
+
+impl Histogram {
+    pub fn new(bounds: &'static [f64]) -> Self {
+        Self {
+            bounds,
+            counts: (0..=bounds.len()).map(|_| AtomicU64::new(0)).collect(),
+            sum_micros: AtomicU64::new(0),
+        }
+    }
+
+    pub fn observe(&self, value: f64) {
+        let i = self
+            .bounds
+            .iter()
+            .position(|b| value <= *b)
+            .unwrap_or(self.bounds.len());
+        self.counts[i].fetch_add(1, Ordering::Relaxed);
+        self.sum_micros
+            .fetch_add((value.max(0.0) * 1e6) as u64, Ordering::Relaxed);
+    }
+
+    fn export(&self, out: &mut String, name: &str, help: &str) {
+        out.push_str(&format!("# HELP {name} {help}\n# TYPE {name} histogram\n"));
+        let mut cumulative = 0;
+        for (i, count) in self.counts.iter().enumerate() {
+            cumulative += count.load(Ordering::Relaxed);
+            let le = self
+                .bounds
+                .get(i)
+                .map_or_else(|| "+Inf".to_string(), |b| b.to_string());
+            out.push_str(&format!("{name}_bucket{{le=\"{le}\"}} {cumulative}\n"));
+        }
+        out.push_str(&format!(
+            "{name}_sum {}\n{name}_count {cumulative}\n",
+            self.sum_micros.load(Ordering::Relaxed) as f64 / 1e6
+        ));
+    }
+}
+
+const SECONDS_BUCKETS: &[f64] = &[
+    0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0,
+];
+const ROUND_BUCKETS: &[f64] = &[0.0, 1.0, 2.0, 3.0, 5.0, 10.0];
 
 /// Blockchain metrics for monitoring and observability
 #[derive(Clone)]
@@ -31,8 +83,16 @@ pub struct Metrics {
     pub block_latency: Arc<AtomicU64>,
     /// Active validator count
     pub validator_count: Arc<AtomicUsize>,
-    /// Total stake of the active validator set
-    pub validator_stake_total: Arc<AtomicU64>,
+    /// Total stake of the active validator set (u128: stake has 18 decimals,
+    /// so a u64 truncated it).
+    pub validator_stake_total: Arc<Mutex<u128>>,
+    /// Time to verify, execute and commit a finalized block.
+    pub block_apply_seconds: Arc<Histogram>,
+    /// Time for the proposer to build a block.
+    pub block_produce_seconds: Arc<Histogram>,
+    /// Consensus round in which each block was committed (0 = first try;
+    /// higher means timeouts, e.g. offline proposers).
+    pub block_commit_round: Arc<Histogram>,
 }
 
 impl Metrics {
@@ -51,7 +111,10 @@ impl Metrics {
             network_bytes_tx: Arc::new(AtomicU64::new(0)),
             block_latency: Arc::new(AtomicU64::new(0)),
             validator_count: Arc::new(AtomicUsize::new(0)),
-            validator_stake_total: Arc::new(AtomicU64::new(0)),
+            validator_stake_total: Arc::new(Mutex::new(0)),
+            block_apply_seconds: Arc::new(Histogram::new(SECONDS_BUCKETS)),
+            block_produce_seconds: Arc::new(Histogram::new(SECONDS_BUCKETS)),
+            block_commit_round: Arc::new(Histogram::new(ROUND_BUCKETS)),
         }
     }
 
@@ -92,10 +155,11 @@ impl Metrics {
         self.finalized_height.store(height, Ordering::Relaxed);
     }
 
-    pub fn update_validator_set(&self, count: usize, stake_total: u64) {
+    pub fn update_validator_set(&self, count: usize, stake_total: u128) {
         self.validator_count.store(count, Ordering::Relaxed);
-        self.validator_stake_total
-            .store(stake_total, Ordering::Relaxed);
+        if let Ok(mut total) = self.validator_stake_total.lock() {
+            *total = stake_total;
+        }
     }
 
     pub fn record_mev_protected_tx(&self) {
@@ -223,8 +287,24 @@ impl Metrics {
         output.push_str("# TYPE blockchain_validator_stake_total gauge\n");
         output.push_str(&format!(
             "blockchain_validator_stake_total {}\n",
-            self.validator_stake_total.load(Ordering::Relaxed)
+            self.validator_stake_total.lock().map(|t| *t).unwrap_or(0)
         ));
+
+        self.block_apply_seconds.export(
+            &mut output,
+            "blockchain_block_apply_seconds",
+            "Time to verify, execute and commit a finalized block",
+        );
+        self.block_produce_seconds.export(
+            &mut output,
+            "blockchain_block_produce_seconds",
+            "Time for this node to build a proposed block",
+        );
+        self.block_commit_round.export(
+            &mut output,
+            "blockchain_block_commit_round",
+            "Consensus round in which each block was committed",
+        );
 
         output
     }
@@ -261,5 +341,20 @@ mod tests {
         let output = metrics.export_prometheus();
         assert!(output.contains("blockchain_transactions_total 1"));
         assert!(output.contains("blockchain_mempool_size 5"));
+    }
+
+    #[test]
+    fn histogram_buckets_are_cumulative() {
+        let metrics = Metrics::new();
+        metrics.block_apply_seconds.observe(0.003);
+        metrics.block_apply_seconds.observe(0.2);
+        metrics.block_apply_seconds.observe(60.0);
+        metrics.update_validator_set(4, 4_000_000_000_000_000_000_000u128);
+        let out = metrics.export_prometheus();
+        assert!(out.contains("blockchain_block_apply_seconds_bucket{le=\"0.005\"} 1"));
+        assert!(out.contains("blockchain_block_apply_seconds_bucket{le=\"0.25\"} 2"));
+        assert!(out.contains("blockchain_block_apply_seconds_bucket{le=\"+Inf\"} 3"));
+        assert!(out.contains("blockchain_block_apply_seconds_count 3"));
+        assert!(out.contains("blockchain_validator_stake_total 4000000000000000000000\n"));
     }
 }

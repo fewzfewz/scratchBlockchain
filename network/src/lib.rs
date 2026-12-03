@@ -33,6 +33,9 @@ pub mod node_key;
 pub mod peer_store;
 pub mod protocol;
 pub mod rate_limiter;
+
+/// Default cap on established connections in each direction.
+pub const DEFAULT_MAX_PEERS: usize = 50;
 pub mod reputation;
 mod scoring;
 pub mod sync;
@@ -53,7 +56,7 @@ use libp2p::{
     Multiaddr, PeerId, StreamProtocol, Swarm,
 };
 use protocol::{BlockExchangeProtocol, BlockRequest, BlockResponse};
-use rate_limiter::{MessageType, RateLimitConfig, RateLimiter};
+use rate_limiter::{MessageType, RateLimitConfig, RateLimiter, SignerLimiter};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
@@ -237,6 +240,8 @@ pub struct NetworkService {
 
     /// Rate limiter to prevent DoS attacks
     rate_limiter: Arc<TokioMutex<RateLimiter>>,
+    /// Consensus budget per validator key (see `SignerLimiter`).
+    signer_limiter: SignerLimiter,
 
     /// Peer reputation system (track good/bad behavior)
     reputation: reputation::PeerReputation,
@@ -296,9 +301,22 @@ impl NetworkService {
     /// # Returns
     /// * `Ok((service, command_sender, event_receiver))` - Network service and channels
     /// * `Err` - If initialization fails
+    ///
+    /// Same as [`Self::with_max_peers`] with the default cap of 50
+    /// established connections in each direction.
     pub fn new(
         bootstrap_nodes: Vec<String>,
         peer_store_path: &str,
+    ) -> Result<NetworkServiceInit, Box<dyn Error>> {
+        Self::with_max_peers(bootstrap_nodes, peer_store_path, DEFAULT_MAX_PEERS)
+    }
+
+    /// Like `new`, capping established connections at `max_peers` incoming
+    /// and `max_peers` outgoing (`network.max_peers` in the node config).
+    pub fn with_max_peers(
+        bootstrap_nodes: Vec<String>,
+        peer_store_path: &str,
+        max_peers: usize,
     ) -> Result<NetworkServiceInit, Box<dyn Error>> {
         // Load (or create once) the node's identity, next to the peer store,
         // so the peer id survives restarts.
@@ -309,7 +327,7 @@ impl NetworkService {
         let local_peer_id = PeerId::from(local_key.public());
         info!("🆔 Local peer id: {}", local_peer_id);
 
-        // Build transport layer with noise encryption and mplex multiplexing
+        // Transport: TCP and WebSocket, Noise encryption, Yamux multiplexing
         let transport = transport::build_transport(&local_key)?;
 
         // ====================================================================
@@ -377,8 +395,8 @@ impl NetworkService {
         let connection_limits_config = connection_limits::ConnectionLimits::default()
             .with_max_pending_incoming(Some(10)) // Max 10 pending incoming connections
             .with_max_pending_outgoing(Some(10)) // Max 10 pending outgoing connections
-            .with_max_established_incoming(Some(50)) // Max 50 established incoming
-            .with_max_established_outgoing(Some(50)) // Max 50 established outgoing
+            .with_max_established_incoming(Some(max_peers as u32))
+            .with_max_established_outgoing(Some(max_peers as u32))
             .with_max_established_per_peer(Some(5)); // Max 5 connections per peer
 
         // ====================================================================
@@ -436,6 +454,7 @@ impl NetworkService {
             event_sender,
             pending_requests: HashSet::new(),
             rate_limiter,
+            signer_limiter: SignerLimiter::new(rate_limiter::CONSENSUS_MSGS_PER_VALIDATOR),
             reputation: reputation::PeerReputation::new(),
             bootstrap_addresses,
             peer_store,
@@ -531,6 +550,9 @@ impl NetworkService {
                 _ = self.reconnect_interval.tick() => {
                     if !self.shutting_down {
                         self.reconnect_known_peers();
+                        // Idle buckets used to accumulate forever.
+                        self.rate_limiter.lock().await.cleanup();
+                        self.signer_limiter.cleanup();
                     }
                 },
             }
@@ -693,8 +715,8 @@ impl NetworkService {
                 // Inbound WebSocket peers arrive through the hosting platform's
                 // proxy, so their remote IP is the proxy's: per-IP limits would
                 // cap the whole public entry point at a handful of peers. They
-                // still count toward the established-connection caps (50
-                // incoming).
+                // still count toward the established-connection cap
+                // (`max_peers`).
                 let via_proxy = matches!(
                     &endpoint,
                     libp2p::core::ConnectedPoint::Listener { local_addr, .. }
@@ -862,18 +884,39 @@ impl NetworkService {
 
                 match common::wire::decode::<ConsensusMessage>(&message.data) {
                     Ok(msg) => {
+                        // Cheap check first: a key outside the validator set
+                        // is worthless to consensus and must not be amplified,
+                        // and dropping it here spares the signature check.
+                        // The relay may be honest (set changes race), so it is
+                        // not penalized.
+                        if !self.signed_by_validator(&msg) {
+                            debug!("Dropping consensus message from a non-validator key");
+                            return Reject;
+                        }
                         if let Err(e) = validate::consensus_message(&msg) {
                             warn!("Rejecting consensus message from {}: {}", source, e);
                             self.penalize(source, 20);
                             return Reject;
                         }
-                        if !self.signed_by_validator(&msg) {
-                            // Validly signed, but not by a validator: worthless
-                            // to consensus and must not be amplified. The
-                            // relay may be honest (set changes race), so it is
-                            // not penalized.
-                            debug!("Dropping consensus message from a non-validator key");
-                            return Reject;
+                        // Budget per signing validator, charged only now that
+                        // the signature is verified (a forged message cannot
+                        // spend a real validator's budget). Over budget: the
+                        // validator is spamming; ignore without blaming the
+                        // relay.
+                        let signer = match &msg {
+                            ConsensusMessage::Vote(vote) => &vote.voter,
+                            ConsensusMessage::Proposal(proposal) => &proposal.proposer,
+                        };
+                        if !self.signer_limiter.check(signer) {
+                            debug!(
+                                "⏱️ Validator {} over its consensus message budget",
+                                signer
+                                    .iter()
+                                    .take(8)
+                                    .map(|b| format!("{:02x}", b))
+                                    .collect::<String>()
+                            );
+                            return Ignore;
                         }
                         debug!("🗳️ Received consensus message from {}", source);
                         self.emit(NetworkEvent::ConsensusMessageReceived(msg));
