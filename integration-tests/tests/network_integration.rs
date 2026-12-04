@@ -19,7 +19,7 @@ fn create_test_components() -> (
 ) {
     let mempool = Arc::new(Mempool::new(MempoolConfig::default()));
     
-    let signing_key = SigningKey::from_bytes(&[0u8; 32]).unwrap(); // Deterministic key for tests
+    let signing_key = SigningKey::from_seed([0u8; 32]); // Deterministic key for tests
     let public_key = signing_key.public_key();
     let validators = vec![ValidatorInfo {
         public_key: public_key.clone(),
@@ -60,7 +60,7 @@ fn create_valid_transaction(nonce: u64, signing_key: &SigningKey) -> Transaction
 
     let mut tx = Transaction {
         sender: [1u8; 20], // Must match genesis account if checking balance, but for propagation it doesn't matter
-        public_key: [0; 32],
+        public_key: Vec::new(),
         nonce,
         payload,
         signature: vec![],

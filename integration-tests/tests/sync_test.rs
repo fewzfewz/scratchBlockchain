@@ -1,6 +1,6 @@
 use common::types::{Block, Transaction};
 use consensus::{EnhancedConsensus, ValidatorInfo};
-use ed25519_dalek::{Signer, SigningKey};
+use common::crypto::SigningKey;
 use mempool::{Mempool, MempoolConfig};
 use network::{NetworkCommand, NetworkEvent, NetworkService};
 use node::block_producer::BlockProducer;
@@ -15,7 +15,7 @@ fn create_test_components() -> (
 ) {
     let mempool = Arc::new(Mempool::new(MempoolConfig::default()));
     
-    let signing_key = SigningKey::from_bytes(&[0u8; 32]); 
+    let signing_key = SigningKey::from_seed([0u8; 32]); 
     let verifying_key = signing_key.verifying_key();
     let validators = vec![ValidatorInfo {
         public_key: verifying_key.to_bytes().to_vec(),

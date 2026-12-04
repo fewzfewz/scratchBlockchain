@@ -377,10 +377,7 @@ mod tests {
     }
 
     fn key(i: u8) -> Vec<u8> {
-        ed25519_dalek::SigningKey::from_bytes(&[i; 32])
-            .verifying_key()
-            .to_bytes()
-            .to_vec()
+        common::crypto::SigningKey::from_seed([i; 32]).public_key()
     }
 
     fn operator(i: u8) -> [u8; 20] {

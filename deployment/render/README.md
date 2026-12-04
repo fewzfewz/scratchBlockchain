@@ -13,7 +13,7 @@
 1. **Validator Keys**: On each `nebula-validator-1`..`4`, add a Render Secret File at `/data/validator_key.json` (`{"secret_key": "..."}`) matching its `public_key` in `deployment/local/configs/genesis.json` (or your custom genesis).
 2. **RPC Secrets** (on `nebula-rpc`):
    - `NODE_API_ADMIN_TOKEN`: strong random bearer token
-   - `NODE_API_DEV_FUNDING_KEY`: optional 64-hex-char Ed25519 seed for faucet/dev funding
+   - `NODE_API_DEV_FUNDING_KEY`: optional 64-hex-char ML-DSA-65 key seed for faucet/dev funding
    - `ETH_RPC_URL`, `ETH_BRIDGE_ADDRESS`: if bridge is enabled
 3. **Bridge Deployment (Sepolia)**:
    ```bash
@@ -26,7 +26,7 @@
    ```
    Copy the deployed `Bridge` address into `ETH_BRIDGE_ADDRESS` on Render and `VITE_BRIDGE_ADDRESS` on Vercel.
 4. **Relayer Secrets**:
-   - `nebula-relayer-1` / `nebula-relayer-2`: set `ETH_RPC_URL`, `ETH_BRIDGE_ADDRESS`, and `RELAYER_KEY` (matching the genesis `bridge.relayers` Ed25519 keys).
+   - `nebula-relayer-1` / `nebula-relayer-2`: set `ETH_RPC_URL`, `ETH_BRIDGE_ADDRESS`, and `RELAYER_KEY` (the genesis `bridge.relayers` entries are the ML-DSA-65 public keys of these seeds; `node key-info --key <file>` prints them).
    - `nebula-eth-unlock-relayer`: set `ETH_RPC_URL`, `ETH_BRIDGE_ADDRESS`, and `RELAYER_PRIVATE_KEYS` (comma-separated Ethereum keys matching `BRIDGE_RELAYERS`).
 
 ## 2. Monitoring

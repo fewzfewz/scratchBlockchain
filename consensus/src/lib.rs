@@ -19,7 +19,6 @@ pub use bft::{BftEngine, BftEvent};
 pub use common::consensus_types::ValidatorInfo;
 use common::traits::Consensus;
 use common::types::{Block, Hash, Header};
-use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
@@ -80,17 +79,10 @@ impl FinalityVote {
 
     /// Verify the vote's signature
     pub fn verify(&self) -> Result<bool, Box<dyn Error>> {
-        use ed25519_dalek::{Signature, VerifyingKey};
-
-        if self.signature.len() != 64 {
-            return Ok(false);
-        }
-
-        let signature = Signature::from_slice(&self.signature)?;
-        let verifying_key = VerifyingKey::from_bytes(self.voter.as_slice().try_into()?)?;
-        let message = self.to_bytes();
-
-        Ok(verifying_key.verify_strict(&message, &signature).is_ok())
+        Ok(
+            common::crypto::verify_signature(&self.voter, &self.to_bytes(), &self.signature)
+                .is_ok(),
+        )
     }
 }
 
@@ -520,28 +512,21 @@ impl EnhancedConsensus {
     pub fn recover_signer(
         validators: &HashSet<Vec<u8>>,
         message: &Hash,
-        signature: &ed25519_dalek::Signature,
+        signature: &[u8],
     ) -> Option<Vec<u8>> {
-        for validator_pubkey in validators {
-            if let Ok(key_bytes) = validator_pubkey.as_slice().try_into() {
-                if let Ok(verifying_key) = VerifyingKey::from_bytes(key_bytes) {
-                    if verifying_key.verify_strict(message, signature).is_ok() {
-                        return Some(validator_pubkey.clone());
-                    }
-                }
-            }
-        }
-        None
+        validators
+            .iter()
+            .find(|pk| common::crypto::verify_signature(pk, message, signature).is_ok())
+            .cloned()
     }
 
     /// Return the public key of the validator that signed this block header.
     pub fn verify_block_author(&self, block: &Block) -> Option<Vec<u8>> {
-        if block.header.signature.is_empty() || block.header.signature.len() != 64 {
+        if block.header.signature.len() != common::crypto::SIGNATURE_LEN {
             return None;
         }
-        let signature = ed25519_dalek::Signature::from_slice(&block.header.signature).ok()?;
         let message = block.header.hash();
-        Self::recover_signer(&self.validators, &message, &signature)
+        Self::recover_signer(&self.validators, &message, &block.header.signature)
     }
 
     /// Get liveness status of validators
@@ -574,8 +559,7 @@ impl Consensus for EnhancedConsensus {
             return Err("Header signature is empty".into());
         }
 
-        // Verify signature length (ed25519 signatures are 64 bytes)
-        if header.signature.len() != 64 {
+        if header.signature.len() != common::crypto::SIGNATURE_LEN {
             return Err("Invalid signature length".into());
         }
 
@@ -585,10 +569,9 @@ impl Consensus for EnhancedConsensus {
         }
 
         // Verify the signature against known validators
-        let signature = Signature::from_slice(&header.signature)?;
         let message = header.hash();
 
-        if Self::recover_signer(&self.validators, &message, &signature).is_none() {
+        if Self::recover_signer(&self.validators, &message, &header.signature).is_none() {
             return Err("Invalid signature or unknown validator".into());
         }
 
@@ -679,20 +662,10 @@ pub struct ViewChangeMessage {
 impl ViewChangeMessage {
     /// Verify the message signature
     pub fn verify(&self) -> Result<bool, Box<dyn Error>> {
-        use ed25519_dalek::{Signature, VerifyingKey};
-
-        if self.signature.len() != 64 {
-            return Ok(false);
-        }
-
-        let signature = Signature::from_slice(&self.signature)?;
-        let verifying_key = VerifyingKey::from_bytes(self.sender.as_slice().try_into()?)?;
-
         let mut message = Vec::new();
         message.extend_from_slice(&self.view_number.to_le_bytes());
         message.extend_from_slice(&self.sender);
-
-        Ok(verifying_key.verify_strict(&message, &signature).is_ok())
+        Ok(common::crypto::verify_signature(&self.sender, &message, &self.signature).is_ok())
     }
 }
 

@@ -95,12 +95,17 @@ This guide covers everything you need to know to run a validator on the Nebula B
 # Create the data directory
 mkdir -p ~/.modular
 
-# Generate a new Ed25519 validator key
+# Generate a new ML-DSA-65 validator key
 modular-node keygen --output ~/.modular/validator_key.json
 
-# View the generated key
-cat ~/.modular/validator_key.json
+# Public key, address and hash-chain seed commitment for genesis or
+# register_validator (takes a few seconds: it builds the 2^22-step chain)
+modular-node key-info --key ~/.modular/validator_key.json
 ```
+
+`key-info` prints `public_key`, `seed_commitment` and `seed_chain_length`.
+Registration needs all three. See [POST_QUANTUM.md](POST_QUANTUM.md) for
+how the seed commitment is used.
 
 Example output:
 ```json

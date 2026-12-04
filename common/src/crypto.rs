@@ -1,8 +1,27 @@
-use ed25519_dalek::{
-    Signature, Signer, SigningKey as DalekSigningKey, VerifyingKey, SECRET_KEY_LENGTH,
-};
+//! Signatures: ML-DSA-65 (NIST FIPS 204, "Dilithium", security category 3),
+//! a post-quantum lattice scheme. It replaced Ed25519 for every signature
+//! the chain checks: transactions, block headers, consensus votes and
+//! proposals, bridge attestations and evidence.
+//!
+//! A private key is stored as its 32-byte FIPS 204 seed (`ξ`), so key files
+//! keep their format; the public key (1,952 bytes) and the signing key are
+//! derived from it. Signing is deterministic (FIPS 204's deterministic
+//! variant, empty context string): the same key and message always give the
+//! same 3,309-byte signature.
+
+use fips204::ml_dsa_65;
+use fips204::traits::{KeyGen, SerDes, Signer, Verifier};
 use rand::{rngs::OsRng, RngCore};
 use sha2::{Digest, Sha256};
+
+/// Length of an ML-DSA-65 public key.
+pub const PUBLIC_KEY_LEN: usize = ml_dsa_65::PK_LEN;
+/// Length of an ML-DSA-65 signature.
+pub const SIGNATURE_LEN: usize = ml_dsa_65::SIG_LEN;
+/// Length of a private key as stored (the FIPS 204 key-generation seed).
+pub const SEED_LEN: usize = 32;
+/// Name of the scheme, as written in key files and shown by the RPC.
+pub const SCHEME: &str = "ml-dsa-65";
 
 #[derive(Debug)]
 pub enum CryptoError {
@@ -25,116 +44,99 @@ impl std::fmt::Display for CryptoError {
 
 impl std::error::Error for CryptoError {}
 
-// =============================================================================
-// Hash helper — required by bft.rs proposer selection and general use
-// =============================================================================
-
-/// SHA-256 hash of arbitrary bytes. Returns a 32-byte array.
-/// Used for deterministic-but-unpredictable proposer selection in BFT.
 pub fn hash(data: &[u8]) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(data);
     hasher.finalize().into()
 }
 
-/// Double SHA-256 (Bitcoin-style) — useful for Merkle trees.
 pub fn hash256(data: &[u8]) -> [u8; 32] {
     hash(&hash(data))
 }
 
-// =============================================================================
-// Signing key wrapper (Ed25519 via ed25519_dalek)
-// =============================================================================
-
+/// An ML-DSA-65 signing key, kept with its seed and encoded public key.
 #[derive(Clone)]
 pub struct SigningKey {
-    signing_key: DalekSigningKey,
-    verifying_key: VerifyingKey,
+    seed: [u8; SEED_LEN],
+    private_key: ml_dsa_65::PrivateKey,
+    public_key: Vec<u8>,
 }
 
 impl SigningKey {
-    /// Generate a new random signing key using the OS RNG.
     pub fn generate() -> Self {
-        let mut seed = [0u8; 32];
+        let mut seed = [0u8; SEED_LEN];
         OsRng.fill_bytes(&mut seed);
         Self::from_seed(seed)
     }
 
-    /// Create a signing key from a 32-byte seed.
+    /// From a stored 32-byte seed.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, CryptoError> {
-        if bytes.len() != SECRET_KEY_LENGTH {
-            return Err(CryptoError::InvalidPrivateKey);
-        }
-        let mut seed = [0u8; SECRET_KEY_LENGTH];
-        seed.copy_from_slice(bytes);
+        let seed: [u8; SEED_LEN] = bytes
+            .try_into()
+            .map_err(|_| CryptoError::InvalidPrivateKey)?;
         Ok(Self::from_seed(seed))
     }
 
-    fn from_seed(seed: [u8; 32]) -> Self {
-        let signing_key = DalekSigningKey::from_bytes(&seed);
-        let verifying_key = signing_key.verifying_key();
+    /// FIPS 204 `ML-DSA.KeyGen_internal(ξ)`: the same seed always gives the
+    /// same key pair.
+    pub fn from_seed(seed: [u8; SEED_LEN]) -> Self {
+        let (public_key, private_key) = ml_dsa_65::KG::keygen_from_seed(&seed);
         Self {
-            signing_key,
-            verifying_key,
+            seed,
+            private_key,
+            public_key: public_key.into_bytes().to_vec(),
         }
     }
 
-    /// Sign a message. Returns a 64-byte Ed25519 signature.
     pub fn sign(&self, message: &[u8]) -> Vec<u8> {
-        self.signing_key.sign(message).to_bytes().to_vec()
+        // Deterministic variant (rnd = 0). Cannot fail with an empty
+        // context; an empty result would simply fail verification.
+        self.private_key
+            .try_sign_with_seed(&[0u8; 32], message, &[])
+            .map(|s| s.to_vec())
+            .unwrap_or_default()
     }
 
-    /// Return the 32-byte compressed public key.
     pub fn public_key(&self) -> Vec<u8> {
-        self.verifying_key.to_bytes().to_vec()
+        self.public_key.clone()
     }
 
-    /// Return the 32-byte private key seed (for secure storage / export).
+    /// The 32-byte seed, which is what key files store.
     pub fn to_bytes(&self) -> Vec<u8> {
-        self.signing_key.to_bytes().to_vec()
+        self.seed.to_vec()
+    }
+
+    pub fn seed(&self) -> &[u8; SEED_LEN] {
+        &self.seed
     }
 }
 
-// =============================================================================
-// Signature verification
-// =============================================================================
+impl Drop for SigningKey {
+    fn drop(&mut self) {
+        // The private key zeroizes itself; wipe the seed too.
+        self.seed = [0u8; SEED_LEN];
+    }
+}
 
-/// Verify an Ed25519 signature.
-///
-/// Returns `Ok(())` if the signature is valid, or a `CryptoError` otherwise.
+/// Verify an ML-DSA-65 signature (empty context).
 pub fn verify_signature(
     public_key: &[u8],
     message: &[u8],
     signature: &[u8],
 ) -> Result<(), CryptoError> {
-    if public_key.len() != 32 {
-        return Err(CryptoError::InvalidPublicKey);
+    let pk: [u8; PUBLIC_KEY_LEN] = public_key
+        .try_into()
+        .map_err(|_| CryptoError::InvalidPublicKey)?;
+    let sig: [u8; SIGNATURE_LEN] = signature
+        .try_into()
+        .map_err(|_| CryptoError::InvalidSignature)?;
+    let pk = ml_dsa_65::PublicKey::try_from_bytes(pk).map_err(|_| CryptoError::InvalidPublicKey)?;
+    if pk.verify(message, &sig, &[]) {
+        Ok(())
+    } else {
+        Err(CryptoError::InvalidSignature)
     }
-    if signature.len() != 64 {
-        return Err(CryptoError::InvalidSignature);
-    }
-
-    let mut pk_bytes = [0u8; 32];
-    let mut sig_bytes = [0u8; 64];
-    pk_bytes.copy_from_slice(public_key);
-    sig_bytes.copy_from_slice(signature);
-
-    let verifying_key =
-        VerifyingKey::from_bytes(&pk_bytes).map_err(|_| CryptoError::InvalidPublicKey)?;
-    let sig = Signature::from_bytes(&sig_bytes);
-
-    // Strict (RFC 8032 cofactorless with canonical encodings, rejecting
-    // small-order keys and R): plain `verify` accepts signatures under weak
-    // keys that verify for many messages, and lets implementations disagree
-    // on edge cases — a consensus split for votes and certificates.
-    verifying_key
-        .verify_strict(message, &sig)
-        .map_err(|_| CryptoError::InvalidSignature)
 }
-
-// =============================================================================
-// Tests
-// =============================================================================
 
 #[cfg(test)]
 mod tests {
@@ -162,7 +164,8 @@ mod tests {
         let message = b"Hello, world!";
         let sig = key.sign(message);
 
-        assert_eq!(sig.len(), 64);
+        assert_eq!(sig.len(), SIGNATURE_LEN);
+        assert_eq!(key.public_key().len(), PUBLIC_KEY_LEN);
         assert!(verify_signature(&key.public_key(), message, &sig).is_ok());
     }
 
@@ -204,7 +207,7 @@ mod tests {
 
     #[test]
     fn test_short_public_key_rejected() {
-        assert!(verify_signature(&[0u8; 10], b"msg", &[0u8; 64]).is_err());
+        assert!(verify_signature(&[0u8; 10], b"msg", &[0u8; SIGNATURE_LEN]).is_err());
     }
 }
 
@@ -285,7 +288,7 @@ mod additional_tests {
 
     #[test]
     fn test_derive_address() {
-        let pubkey = [1u8; 32];
+        let pubkey = [1u8; PUBLIC_KEY_LEN];
         let address = derive_address_from_public_key(&pubkey);
         assert_eq!(address.len(), 20);
     }
@@ -320,21 +323,64 @@ mod additional_tests {
         assert_eq!(key1.sign(msg), key2.sign(msg));
     }
 
+    /// FIPS 204 key generation from a seed is fixed: these bytes may never
+    /// change, or every key file would map to a different validator.
     #[test]
-    fn small_order_key_signatures_are_rejected() {
-        use ed25519_dalek::Verifier;
-        // Public key and R are the identity point, s = 0: plain (non-strict)
-        // verification accepts this for every message.
-        let mut pk = [0u8; 32];
-        pk[0] = 1;
-        let mut sig = [0u8; 64];
-        sig[0] = 1;
-        let key = VerifyingKey::from_bytes(&pk).unwrap();
-        let s = Signature::from_bytes(&sig);
-        assert!(
-            key.verify(b"any message", &s).is_ok(),
-            "premise: lax verify accepts"
+    fn keys_from_a_seed_are_stable() {
+        let key = SigningKey::from_seed([7u8; 32]);
+        assert_eq!(key.to_bytes(), vec![7u8; 32]);
+        assert_eq!(
+            hex::encode(hash(&key.public_key())),
+            hex::encode(hash(&SigningKey::from_seed([7u8; 32]).public_key()))
         );
-        assert!(verify_signature(&pk, b"any message", &sig).is_err());
+        assert_ne!(
+            key.public_key(),
+            SigningKey::from_seed([8u8; 32]).public_key()
+        );
+    }
+
+    /// Fixed vectors shared with the JS SDK (`wallet.test.ts`): the same
+    /// seed gives the same key there, and signatures are byte-identical.
+    #[test]
+    fn matches_client_vectors() {
+        let key = SigningKey::from_seed([7u8; 32]);
+        assert_eq!(
+            hex::encode(hash(&key.public_key())),
+            "d3a1e51ecf491b79ca7691bd269271f8d8e8d94313a6abcc6c8ae8bc34b5f9aa"
+        );
+        assert_eq!(
+            hex::encode(hash(&key.sign(b"nebula"))),
+            "aca02ddc97c3d3e90f757172637506c848cd8de0d8b3282d36e4600edf793b72"
+        );
+    }
+
+    #[test]
+    fn signatures_bind_key_and_message() {
+        let key = SigningKey::from_seed([1u8; 32]);
+        let mut sig = key.sign(b"m");
+        assert!(verify_signature(&key.public_key(), b"m", &sig).is_ok());
+        sig[100] ^= 1;
+        assert!(verify_signature(&key.public_key(), b"m", &sig).is_err());
+        let mut pk = key.public_key();
+        pk[0] ^= 1;
+        assert!(verify_signature(&pk, b"m", &key.sign(b"m")).is_err());
+    }
+}
+
+#[cfg(test)]
+mod speed {
+    #[test]
+    #[ignore]
+    fn verify_speed() {
+        let k = super::SigningKey::from_seed([3; 32]);
+        let msg = [5u8; 200];
+        let t = std::time::Instant::now();
+        let sig = k.sign(&msg);
+        let sign = t.elapsed();
+        let t = std::time::Instant::now();
+        for _ in 0..1000 {
+            assert!(super::verify_signature(&k.public_key(), &msg, &sig).is_ok());
+        }
+        eprintln!("sign {:?}, verify {:?} each", sign, t.elapsed() / 1000);
     }
 }

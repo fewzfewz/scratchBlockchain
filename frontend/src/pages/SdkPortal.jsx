@@ -95,7 +95,7 @@ export default function SdkPortal() {
               {[
                 { icon: Zap, label: 'Finality', value: '<1s', sub: 'Light load, local devnet', chip: 'from-amber-500 to-orange-600' },
                 { icon: Gauge, label: 'Throughput', value: '~240', sub: 'Tx/s sustained (devnet benchmark)', chip: 'from-emerald-600 to-teal-600' },
-                { icon: Shield, label: 'Cryptography', value: 'Ed25519', sub: 'Signature scheme', chip: 'from-blue-600 to-cyan-600' },
+                { icon: Shield, label: 'Cryptography', value: 'ML-DSA-65', sub: 'Post-quantum signatures (FIPS 204)', chip: 'from-blue-600 to-cyan-600' },
                 { icon: Layers, label: 'Fee market', value: 'EIP-1559', sub: 'Base + priority fees', chip: 'from-violet-600 to-purple-600' },
               ].map(({ icon: Icon, label, value, sub, chip }) => (
                 <div key={label} className="p-4 rounded-2xl glass-strong hover:-translate-y-0.5 hover:shadow-lg hover:shadow-blue-500/5 transition-all">

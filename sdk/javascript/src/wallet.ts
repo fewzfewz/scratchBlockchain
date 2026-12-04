@@ -1,4 +1,4 @@
-import { ed25519 } from "@noble/curves/ed25519";
+import { ml_dsa65 } from "@noble/post-quantum/ml-dsa";
 import { sha256 } from "@noble/hashes/sha256";
 import { bytesToHex, hexToBytes } from "@noble/hashes/utils";
 import { generateMnemonic, mnemonicToSeedSync } from "bip39";
@@ -33,7 +33,53 @@ function concatBytes(parts: Uint8Array[]): Uint8Array {
   return out;
 }
 
-const TX_DOMAIN = new TextEncoder().encode("NEBULA_TX_V2");
+const TX_DOMAIN = new TextEncoder().encode("NEBULA_TX_V3");
+
+/** ML-DSA-65 (FIPS 204) sizes. */
+export const PUBLIC_KEY_LEN = 1952;
+export const SIGNATURE_LEN = 3309;
+
+/** The ML-DSA-65 key pair of a 32-byte seed (FIPS 204 `KeyGen_internal(ξ)`). */
+export function keyPairFromSeed(seed: Uint8Array): { publicKey: Uint8Array; secretKey: Uint8Array } {
+  if (seed.length !== 32) throw new Error("an ML-DSA key seed is 32 bytes");
+  return ml_dsa65.keygen(seed);
+}
+
+/**
+ * ML-DSA-65 signature with an empty context, deterministic variant: the same
+ * bytes the node's Rust signer produces (`M' = 0 ‖ 0 ‖ msg`, rnd = 0).
+ */
+export function mlDsaSign(secretKey: Uint8Array, msg: Uint8Array): Uint8Array {
+  const prefixed = new Uint8Array(2 + msg.length);
+  prefixed.set(msg, 2);
+  return ml_dsa65.internal.sign(secretKey, prefixed, new Uint8Array(32));
+}
+
+const SEED_SECRET_DOMAIN = new TextEncoder().encode("NEBULA_REVEAL_SECRET_V1");
+const SEED_STEP_DOMAIN = new TextEncoder().encode("NEBULA_REVEAL_STEP_V1");
+/** Default seed-chain length (as `node key-info`). */
+export const DEFAULT_SEED_CHAIN_LEN = 1 << 22;
+
+/**
+ * Anchor of a validator's proposer-seed hash chain (Rust
+ * `common::seed_reveal::RevealChain::for_key(seed, length).anchor()`):
+ * `step^length(sha256(SECRET_DOMAIN ‖ seed ‖ 0u64))`. Hashes `length` times
+ * (a few seconds for the default).
+ */
+export function seedCommitment(keySeed: Uint8Array, length: number = DEFAULT_SEED_CHAIN_LEN): string {
+  let x = sha256(concatBytes([SEED_SECRET_DOMAIN, keySeed, uint64LE(0)]));
+  const buf = new Uint8Array(SEED_STEP_DOMAIN.length + 32);
+  buf.set(SEED_STEP_DOMAIN);
+  for (let i = 0; i < length; i++) {
+    buf.set(x, SEED_STEP_DOMAIN.length);
+    x = sha256(buf);
+  }
+  return bytesToHex(x);
+}
+
+export function mlDsaVerify(publicKey: Uint8Array, msg: Uint8Array, sig: Uint8Array): boolean {
+  return ml_dsa65.verify(publicKey, msg, sig);
+}
 
 /**
  * Bytes whose SHA-256 is signed — must match Rust `Transaction::hash`
@@ -66,6 +112,7 @@ export function transactionSigningBytes(tx: {
     TX_DOMAIN,
     tx.sender,
     uint64LE(tx.nonce),
+    uint64LE(tx.publicKey.length),
     tx.publicKey,
     uint64LE(tx.payload.length),
     tx.payload,
@@ -79,7 +126,9 @@ export function transactionSigningBytes(tx: {
 }
 
 export class Wallet {
+  /** The 32-byte ML-DSA key seed (what is stored and exported). */
   private privateKey: Uint8Array;
+  private secretKey: Uint8Array;
   public readonly address: string;
   public readonly publicKey: string;
 
@@ -91,7 +140,8 @@ export class Wallet {
       this.privateKey = privateKey;
     }
 
-    const pubKey = ed25519.getPublicKey(this.privateKey);
+    const { publicKey: pubKey, secretKey } = keyPairFromSeed(this.privateKey);
+    this.secretKey = secretKey;
     this.publicKey = bytesToHex(pubKey);
     // Address = last 20 bytes of SHA-256(public_key), hex with 0x prefix
     const hash = sha256(pubKey);
@@ -99,7 +149,7 @@ export class Wallet {
   }
 
   static generate(): Wallet {
-    const privateKey = ed25519.utils.randomPrivateKey();
+    const privateKey = crypto.getRandomValues(new Uint8Array(32));
     return new Wallet(privateKey);
   }
 
@@ -121,8 +171,7 @@ export class Wallet {
   async signMessage(message: string): Promise<string> {
     const msgBytes = new TextEncoder().encode(message);
     const h = sha256(msgBytes);
-    const signature = ed25519.sign(h, this.privateKey);
-    return bytesToHex(signature);
+    return bytesToHex(mlDsaSign(this.secretKey, h));
   }
 
   async signTransaction(tx: TransactionRequest): Promise<Transaction> {
@@ -159,7 +208,7 @@ export class Wallet {
     });
 
     const hash = sha256(message);
-    const signatureBytes = ed25519.sign(hash, this.privateKey);
+    const signatureBytes = mlDsaSign(this.secretKey, hash);
 
     return {
       sender,
@@ -199,7 +248,7 @@ export class Wallet {
       const h = sha256(msgBytes);
       const sigBytes = hexToBytes(signature);
       const pkBytes = hexToBytes(publicKey);
-      return ed25519.verify(sigBytes, h, pkBytes);
+      return mlDsaVerify(pkBytes, h, sigBytes);
     } catch {
       return false;
     }
@@ -264,12 +313,22 @@ export class ConnectedWallet {
     });
   }
 
-  /** Register this account as a validator, bonding `stake` wei from its balance. */
-  async registerValidator(stake: string, commissionRate: number = 10): Promise<any> {
+  /**
+   * Register this account as a validator, bonding `stake` wei from its
+   * balance. The node that validates must run with this same key: the
+   * registration commits to the key's proposer-seed chain.
+   */
+  async registerValidator(
+    stake: string,
+    commissionRate: number = 10,
+    seedChainLength: number = DEFAULT_SEED_CHAIN_LEN,
+  ): Promise<any> {
     return this.submitGovernanceAction({
       action: "register_validator",
       stake,
       commission_rate: commissionRate,
+      seed_commitment: seedCommitment(hexToBytes(this.wallet.getPrivateKey()), seedChainLength),
+      seed_chain_length: seedChainLength,
     });
   }
 

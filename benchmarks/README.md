@@ -49,7 +49,7 @@ What changed between the two 5,000-transfer rows, in order of effect:
    (Runs at ~600 tx/s were measured before the propose timeout was
    scheduled per height; that version stalled for good whenever a round-0
    proposer was offline.)
-3. Signature checks: each transaction's Ed25519 signature is verified once
+3. Signature checks: each transaction's ML-DSA-65 signature is verified once
    per node (RPC/mempool) and cached; the remaining checks in a block run in
    parallel. Proposals already validated are not re-validated when the
    proposer rebroadcasts them.

@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { Shield, RefreshCw, CheckCircle2, AlertCircle, ExternalLink, BookOpen, Activity, Server, BellRing, LogOut, Unlock, UserCheck, Download, Link2, Compass } from 'lucide-react'
-import { adminHeaders, signAndSubmit, waitForReceipt, walletAddress, loadWalletKeyPair, toHex, getApiUrl, nblToWei } from '../lib/chain.js'
+import { adminHeaders, signAndSubmit, waitForReceipt, walletAddress, loadWalletKeyPair, toHex, getApiUrl, nblToWei, seedCommitment, DEFAULT_SEED_CHAIN_LEN } from '../lib/chain.js'
 import { Page, PageHeader, Card, Field, Button, Notice, Badge, KeyValue, buttonClass, inputClass } from '../components/ui.jsx'
 
 // Public entry point of the network (the Render `nebula-seed` service): libp2p
@@ -130,7 +130,14 @@ export default function ValidatorOnboardPage() {
       // registers it as a validator once the transaction is in a block.
       const payload = Array.from(
         new TextEncoder().encode(
-          JSON.stringify({ action: 'register_validator', stake: nblToWei(stakeNbl).toString(), commission_rate: rate }),
+          JSON.stringify({
+            action: 'register_validator',
+            stake: nblToWei(stakeNbl).toString(),
+            commission_rate: rate,
+            // Commits to this key's proposer-seed chain (hashed here, a few seconds).
+            seed_commitment: seedCommitment(loadWalletKeyPair().seed),
+            seed_chain_length: DEFAULT_SEED_CHAIN_LEN,
+          }),
         ),
       )
       const { hash } = await signAndSubmit({ from: myAddr, to: null, valueWei: 0, payload })
@@ -188,9 +195,9 @@ export default function ValidatorOnboardPage() {
     const kp = loadWalletKeyPair()
     if (!kp) return
     const payload = {
-      secret_key: toHex(kp.secretKey.slice(0, 32)),
+      secret_key: toHex(kp.seed),
       public_key: toHex(kp.publicKey),
-      key_type: 'ed25519',
+      key_type: 'ml-dsa-65',
     }
     const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' })
     const url = URL.createObjectURL(blob)

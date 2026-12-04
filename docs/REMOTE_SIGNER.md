@@ -22,7 +22,7 @@ With a remote signer, the key lives in a separate process, ideally on a separate
 - **Signing other things.** The signer only signs:
   - votes and proposals for its own key and its configured chain ID;
   - block headers, which it receives whole and hashes itself, and only if its key is the proposer;
-  - VRF proofs.
+  - hash-chain seed reveals (`seed_reveal`; it never reveals a value earlier in the chain than one already revealed).
 
   It never signs a bare 32-byte hash, so a compromised node cannot use it to sign a transaction that spends the validator's account.
 

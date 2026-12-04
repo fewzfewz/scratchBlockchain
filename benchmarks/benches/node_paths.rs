@@ -32,7 +32,7 @@ fn signed_transfers(n: usize, nonce: u64) -> Vec<Transaction> {
         .map(|i| {
             let mut seed = [7u8; 32];
             seed[..8].copy_from_slice(&(i as u64).to_le_bytes());
-            let key = ed25519_dalek::SigningKey::from_bytes(&seed);
+            let key = common::crypto::SigningKey::from_seed(seed);
             let mut tx = Transaction::simple_transfer([0; 20], [9; 20], 1, nonce, CHAIN_ID);
             tx.max_priority_fee_per_gas = 1_000_000_000;
             tx.sign_with(&key);

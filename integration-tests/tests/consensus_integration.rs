@@ -1,7 +1,7 @@
 use consensus::{EnhancedConsensus, ValidatorInfo, FinalityVote};
 use common::types::Header;
 use common::traits::Consensus;
-use ed25519_dalek::{Signer, SigningKey};
+use common::crypto::SigningKey;
 use rand::rngs::OsRng;
 use rand::RngCore;
 
@@ -86,7 +86,7 @@ fn test_finality_voting_scenario() {
             block_hash,
             block_number,
             voter: validators[i].public_key.clone(),
-            signature: vec![0; 64], // Simplified signature
+            signature: vec![0; common::crypto::SIGNATURE_LEN], // Simplified signature
         };
         
         // In a real integration test, we would use the public API to submit votes

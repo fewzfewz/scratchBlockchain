@@ -1,6 +1,6 @@
 import { useState, useEffect, useMemo } from "react";
 import { Page, PageHeader, LiveBadge, Notice, Tabs as KitTabs } from '../components/ui.jsx'
-import { signTx, intrinsicGas } from "../lib/chain.js";
+import { signTx, intrinsicGas, accountFromPriv } from "../lib/chain.js";
 import {
   BarChart3, Vote, FileText, PlusCircle, Wallet, TrendingUp,
   TrendingDown, Clock, CheckCircle, XCircle, AlertTriangle,
@@ -23,13 +23,15 @@ function loadWallet() {
     const active = parseInt(localStorage.getItem("nebula_active_account") || "0");
     const acc = saved[active] || saved[0];
     if (acc && acc.pub && acc.priv) {
-      return { publicKey: fromHex(acc.pub), secretKey: fromHex(acc.priv), address: acc.addr };
+      const { keyPair, addr } = accountFromPriv(acc.priv);
+      return { ...keyPair, address: addr };
     }
   }
   const priv = localStorage.getItem("nebula_wallet_priv");
   const pub = localStorage.getItem("nebula_wallet_pub");
   if (priv && pub) {
-    return { publicKey: fromHex(pub), secretKey: fromHex(priv), address: localStorage.getItem("nebula_wallet_addr") || "" };
+    const { keyPair, addr } = accountFromPriv(priv);
+    return { ...keyPair, address: addr };
   }
   return null;
 }

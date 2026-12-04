@@ -23,8 +23,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use clap::Parser;
+use common::crypto::SigningKey;
 use common::types::{Address, Transaction};
-use ed25519_dalek::SigningKey;
 use tokio::sync::{Mutex, Semaphore};
 
 const NBL: u128 = 1_000_000_000_000_000_000;
@@ -37,7 +37,7 @@ struct Args {
     /// RPC endpoints (comma separated); submissions rotate over them.
     #[arg(long, value_delimiter = ',', default_value = "http://127.0.0.1:8545")]
     rpc: Vec<String>,
-    /// Ed25519 seed (64 hex) of a funded account.
+    /// ML-DSA-65 key seed (64 hex) of a funded account.
     #[arg(long, env = "LOADGEN_FUNDER_KEY")]
     funder_key: String,
     /// Numeric chain ID.
@@ -88,7 +88,18 @@ impl Rpc {
 
     /// `Ok(hash)` if the pool accepted it, `Err(reason)` otherwise.
     async fn submit(&self, tx: &Transaction) -> std::result::Result<String, String> {
-        let url = format!("{}/submit_tx", self.url());
+        self.submit_to(self.url(), tx).await
+    }
+
+    /// Submit to the first endpoint, the one `account` reads. Funding uses
+    /// it: the nonce window is checked against the receiving node's state,
+    /// which another endpoint may not have caught up to yet.
+    async fn submit_first(&self, tx: &Transaction) -> std::result::Result<String, String> {
+        self.submit_to(&self.urls[0], tx).await
+    }
+
+    async fn submit_to(&self, base: &str, tx: &Transaction) -> std::result::Result<String, String> {
+        let url = format!("{}/submit_tx", base);
         let resp = self
             .http
             .post(&url)
@@ -167,7 +178,7 @@ fn transfer(
     let mut tx = Transaction {
         sender: [0; 20],
         nonce,
-        public_key: [0; 32],
+        public_key: Vec::new(),
         payload: vec![],
         signature: vec![],
         gas_limit: common::types::intrinsic_gas(&[]),
@@ -182,7 +193,7 @@ fn transfer(
 }
 
 fn address(key: &SigningKey) -> Address {
-    common::crypto::derive_address_from_public_key(&key.verifying_key().to_bytes())
+    common::crypto::derive_address_from_public_key(&key.public_key())
 }
 
 fn percentile(sorted: &[f64], p: f64) -> f64 {
@@ -230,7 +241,7 @@ async fn fund(
         let start = nonce;
         for to in chunk {
             let tx = transfer(funder, nonce, *to, amount, args.chain_id, fee.0, fee.1);
-            rpc.submit(&tx)
+            rpc.submit_first(&tx)
                 .await
                 .map_err(|e| anyhow!("funding transfer refused: {}", e))?;
             nonce += 1;
@@ -300,7 +311,7 @@ async fn main() -> Result<()> {
     let seed: [u8; 32] = hex::decode(args.funder_key.trim_start_matches("0x"))?
         .try_into()
         .map_err(|_| anyhow!("--funder-key must be 32 bytes of hex"))?;
-    let funder = SigningKey::from_bytes(&seed);
+    let funder = SigningKey::from_seed(seed);
     let rpc = Arc::new(Rpc {
         http: reqwest::Client::builder()
             .timeout(Duration::from_secs(10))
@@ -320,7 +331,7 @@ async fn main() -> Result<()> {
             s[..8].copy_from_slice(&args.seed.to_le_bytes());
             s[8..16].copy_from_slice(&(i as u64).to_le_bytes());
             s[16] = 0x4c; // 'L'
-            SigningKey::from_bytes(&s)
+            SigningKey::from_seed(s)
         })
         .collect();
 

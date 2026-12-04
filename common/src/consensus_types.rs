@@ -121,7 +121,9 @@ pub struct Vote {
     pub round: u64,
     pub step: Step,
     pub block_hash: Option<Hash>, // None for nil
+    #[serde(with = "serde_bytes")]
     pub signature: Vec<u8>,
+    #[serde(with = "serde_bytes")]
     pub voter: Vec<u8>,
 }
 
@@ -156,7 +158,9 @@ pub struct Proposal {
     pub height: u64,
     pub round: u64,
     pub block: Block,
+    #[serde(with = "serde_bytes")]
     pub signature: Vec<u8>,
+    #[serde(with = "serde_bytes")]
     pub proposer: Vec<u8>,
     /// Tendermint's `validRound`: the round in which `block` got a prevote
     /// quorum (a proof of lock), re-proposed here. `None` is the paper's -1:
@@ -232,7 +236,9 @@ pub struct SignedProposal {
     pub round: u64,
     pub valid_round: Option<u64>,
     pub block_hash: Hash,
+    #[serde(with = "serde_bytes")]
     pub proposer: Vec<u8>,
+    #[serde(with = "serde_bytes")]
     pub signature: Vec<u8>,
 }
 
@@ -388,6 +394,7 @@ pub enum ConsensusMessage {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ValidatorInfo {
     /// Ed25519 public key (32 bytes)
+    #[serde(with = "serde_bytes")]
     pub public_key: Vec<u8>,
     /// Staked amount (higher stake = more voting power)
     pub stake: u128,

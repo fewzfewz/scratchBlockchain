@@ -238,9 +238,20 @@ impl Validator {
 
             // Validate public key format
             let pk_clean = validator.public_key.trim_start_matches("0x");
-            if pk_clean.len() != 64 && pk_clean.len() != 66 {
+            if pk_clean.len() != 2 * common::crypto::PUBLIC_KEY_LEN {
                 return Err(anyhow!(
-                    "Invalid public key format for {}: must be 32 or 33 bytes",
+                    "Invalid public key for {}: must be an ML-DSA-65 key (1952 bytes, hex)",
+                    validator.address
+                ));
+            }
+
+            let commitment = validator.seed_commitment.trim_start_matches("0x");
+            if commitment.len() != 64
+                || hex::decode(commitment).is_err()
+                || validator.seed_chain_length == 0
+            {
+                return Err(anyhow!(
+                    "Validator {} needs seed_commitment and seed_chain_length (run `node key-info`)",
                     validator.address
                 ));
             }

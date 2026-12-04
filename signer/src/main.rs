@@ -78,6 +78,9 @@ struct Signer {
     auth_key: Vec<u8>,
     state_path: PathBuf,
     last: Option<Watermark>,
+    reveals: common::seed_reveal::RevealCache,
+    /// Lowest `remaining` a reveal was served for since start.
+    lowest_reveal: Option<u64>,
 }
 
 fn load_key(path: &Path) -> Result<SigningKey, String> {
@@ -136,15 +139,31 @@ impl Signer {
                 }
                 Ok(self.key.sign(&header.hash()))
             }
-            "vrf_prove" => {
-                let seed: [u8; 32] = self
-                    .key
-                    .to_bytes()
-                    .try_into()
-                    .map_err(|_| "key is not a 32-byte seed")?;
-                common::vrf::prove(&seed, &data)
-                    .map(|(proof, _)| proof.to_vec())
-                    .ok_or_else(|| "VRF proof failed".into())
+            "seed_reveal" => {
+                let remaining = u64::from_le_bytes(
+                    data.as_slice()
+                        .try_into()
+                        .map_err(|_| "seed_reveal takes a u64")?,
+                );
+                // Reveals are made in decreasing `remaining` order. Serving a
+                // much lower one would disclose every reveal above it, and
+                // with them this validator's future schedule contributions.
+                if let Some(lowest) = self.lowest_reveal {
+                    if remaining.saturating_add(1) < lowest {
+                        return Err(format!(
+                            "reveal {} is ahead of the next one due ({})",
+                            remaining,
+                            lowest - 1
+                        ));
+                    }
+                }
+                let reveal = self
+                    .reveals
+                    .reveal(self.key.seed(), remaining)
+                    .ok_or("no reveals left")?;
+                self.lowest_reveal =
+                    Some(self.lowest_reveal.map_or(remaining, |l| l.min(remaining)));
+                Ok(reveal.to_vec())
             }
             other => Err(format!("unknown op {}", other)),
         }
@@ -172,7 +191,7 @@ impl Signer {
             }
             if hrs == last.hrs() {
                 if last.sign_bytes == hex::encode(bytes) {
-                    // The same message again: same signature (Ed25519 is
+                    // The same message again: same signature (ML-DSA signing here is
                     // deterministic, but return the stored one anyway).
                     return hex::decode(&last.signature).map_err(|e| e.to_string());
                 }
@@ -260,6 +279,8 @@ fn run(args: Args) -> Result<(), String> {
         auth_key,
         state_path,
         last,
+        reveals: Default::default(),
+        lowest_reveal: None,
     }));
     let listener = TcpListener::bind(&args.listen).map_err(|e| e.to_string())?;
     for stream in listener.incoming() {
@@ -291,11 +312,13 @@ mod tests {
 
     fn signer(dir: &Path) -> Signer {
         Signer {
-            key: SigningKey::from_bytes(&[5u8; 32]).unwrap(),
+            key: SigningKey::from_seed([5u8; 32]),
             chain_id: 1,
             auth_key: AUTH.to_vec(),
             state_path: dir.join("state.json"),
             last: None,
+            reveals: Default::default(),
+            lowest_reveal: None,
         }
     }
 
@@ -359,7 +382,7 @@ mod tests {
         let _ = set_consensus_chain_id(1);
         let dir = tempfile::tempdir().unwrap();
         let mut s = signer(dir.path());
-        let other = SigningKey::from_bytes(&[6u8; 32]).unwrap();
+        let other = SigningKey::from_seed([6u8; 32]);
         assert!(s
             .sign_consensus(&vote(&other, 1, 0, Step::Prevote, 1).signing_bytes())
             .is_err());
@@ -379,7 +402,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let address = spawn(dir.path());
         let remote = RemoteSigner::connect(&address, AUTH.to_vec()).unwrap();
-        let key = SigningKey::from_bytes(&[5u8; 32]).unwrap();
+        let key = SigningKey::from_seed([5u8; 32]);
         assert_eq!(remote.public_key(), key.public_key().as_slice());
         let signer = ValidatorSigner::Remote(Arc::new(remote));
 
@@ -395,18 +418,20 @@ mod tests {
 
         // Header: signed over its hash, only for this proposer.
         let mut header = common::types::Block::genesis().header;
-        header.proposer = key.public_key().try_into().unwrap();
+        header.proposer = key.public_key();
         let sig = signer.sign_header(&header).unwrap();
         assert!(common::crypto::verify_signature(&key.public_key(), &header.hash(), &sig).is_ok());
-        header.proposer = [1u8; 32];
+        header.proposer = vec![1u8; 32];
         assert!(signer.sign_header(&header).is_err());
 
-        // VRF proof matches a local one.
-        let local = ValidatorSigner::Local(key.clone());
-        assert_eq!(
-            signer.vrf_prove(b"alpha").unwrap(),
-            local.vrf_prove(b"alpha").unwrap()
-        );
+        // Reveals match a local chain, in decreasing order only.
+        let chain = common::seed_reveal::RevealChain::for_key(key.seed(), 100);
+        assert_eq!(signer.seed_reveal(100).unwrap(), chain.reveal(100).unwrap());
+        assert_eq!(signer.seed_reveal(99).unwrap(), chain.reveal(99).unwrap());
+        assert_eq!(signer.seed_reveal(99).unwrap(), chain.reveal(99).unwrap());
+        assert!(signer.seed_reveal(10).is_err());
+        let local = ValidatorSigner::from(key.clone());
+        assert_eq!(local.seed_reveal(98).unwrap(), chain.reveal(98).unwrap());
 
         // Wrong auth key: refused.
         assert!(RemoteSigner::connect(&address, vec![0u8; 32]).is_err());

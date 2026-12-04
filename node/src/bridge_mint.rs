@@ -255,8 +255,8 @@ pub fn apply_burn(
 mod tests {
     use super::*;
 
-    fn relayer(seed: u8) -> ed25519_dalek::SigningKey {
-        ed25519_dalek::SigningKey::from_bytes(&[seed; 32])
+    fn relayer(seed: u8) -> common::crypto::SigningKey {
+        common::crypto::SigningKey::from_seed([seed; 32])
     }
 
     const ETH_BRIDGE: [u8; 20] = [9u8; 20];
@@ -278,7 +278,7 @@ mod tests {
     }
 
     fn mint_tx(
-        signers: &[&ed25519_dalek::SigningKey],
+        signers: &[&common::crypto::SigningKey],
         lock: EthLock,
     ) -> common::types::Transaction {
         let attestations = signers
@@ -299,7 +299,7 @@ mod tests {
         let trie = Arc::new(Mutex::new(PatriciaTrie::new(inner).unwrap()));
         let config = BridgeConfig {
             relayers: (1u8..=3)
-                .map(|i| hex::encode(relayer(i).verifying_key().to_bytes()))
+                .map(|i| hex::encode(relayer(i).public_key()))
                 .collect(),
             threshold,
             eth_chain_id: 11155111,
@@ -391,8 +391,7 @@ mod tests {
         let user = relayer(7);
         let mut tx = common::types::Transaction::simple_transfer([0; 20], [0; 20], 0, 0, 1);
         tx.to = None;
-        tx.sender =
-            common::crypto::derive_address_from_public_key(&user.verifying_key().to_bytes());
+        tx.sender = common::crypto::derive_address_from_public_key(&user.public_key());
         crate::accounts::store(&chain, &tx.sender, 500, 1).unwrap();
         tx.payload = format!(
             r#"{{"action":"bridge_burn","eth_recipient":"0x{}"}}"#,

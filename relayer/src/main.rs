@@ -230,8 +230,8 @@ impl State {
 struct Relayer {
     args: Args,
     http: reqwest::Client,
-    key: ed25519_dalek::SigningKey,
-    submitter: ed25519_dalek::SigningKey,
+    key: common::crypto::SigningKey,
+    submitter: common::crypto::SigningKey,
     /// The Ethereum chain and contract attestations are bound to.
     eth_side: EthBridgeId,
     state: State,
@@ -251,10 +251,10 @@ impl PendingLock {
     }
 }
 
-fn parse_key(hex_seed: &str) -> Result<ed25519_dalek::SigningKey> {
+fn parse_key(hex_seed: &str) -> Result<common::crypto::SigningKey> {
     let seed: [u8; 32] =
         bridge::decode_fixed(hex_seed).ok_or_else(|| anyhow!("key must be 32 hex bytes"))?;
-    Ok(ed25519_dalek::SigningKey::from_bytes(&seed))
+    Ok(common::crypto::SigningKey::from_seed(seed))
 }
 
 impl Relayer {
@@ -389,7 +389,7 @@ impl Relayer {
 
     /// Attest every pending lock and submit the ones that are ready.
     async fn process_pending(&mut self) -> Result<()> {
-        let me = hex::encode(self.key.verifying_key().to_bytes());
+        let me = hex::encode(self.key.public_key());
         let ours = format!("0x{}", hex::encode(self.eth_side.address));
         let locks: Vec<(u64, PendingLock)> = self
             .state
@@ -515,9 +515,7 @@ impl Relayer {
     }
 
     async fn submit_mint(&self, mint: &BridgeMint) -> Result<String> {
-        let sender = common::crypto::derive_address_from_public_key(
-            &self.submitter.verifying_key().to_bytes(),
-        );
+        let sender = common::crypto::derive_address_from_public_key(&self.submitter.public_key());
         let balance = self
             .nebula_get(&format!("/balance/{}", hex::encode(sender)))
             .await?;
@@ -610,7 +608,7 @@ async fn main() -> Result<()> {
     let state = State::load(&args.state_file, args.start_block);
     info!(
         "Relayer {} — Ethereum {} bridge {} from block {}, {} Nebula node(s), {} confirmations",
-        hex::encode(key.verifying_key().to_bytes()),
+        hex::encode(key.public_key()),
         args.eth_rpc,
         args.bridge,
         state.next_block,

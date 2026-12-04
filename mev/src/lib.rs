@@ -9,7 +9,6 @@
 
 use common::crypto::SigningKey;
 use common::types::{Block, Transaction};
-use ed25519_dalek::Verifier;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -539,33 +538,12 @@ impl MEVAuction {
 
     /// Verify bid signature
     fn verify_bid_signature(&self, bid: &BuilderBid) -> bool {
-        use ed25519_dalek::{Signature, VerifyingKey};
-
-        if bid.signature.len() != 64 {
-            return false;
-        }
-
-        let signature = match Signature::from_slice(&bid.signature) {
-            Ok(sig) => sig,
-            Err(_) => return false,
-        };
-
-        let verifying_key = match VerifyingKey::from_bytes(
-            bid.builder_pubkey
-                .as_slice()
-                .try_into()
-                .unwrap_or(&[0u8; 32]),
-        ) {
-            Ok(key) => key,
-            Err(_) => return false,
-        };
-
         let mut message = Vec::new();
         message.extend_from_slice(&bid.bid_amount.to_le_bytes());
         message.extend_from_slice(&bid.tx_root);
         message.extend_from_slice(&bid.timestamp.to_le_bytes());
 
-        verifying_key.verify(&message, &signature).is_ok()
+        common::crypto::verify_signature(&bid.builder_pubkey, &message, &bid.signature).is_ok()
     }
 
     /// Get current highest bid
@@ -844,29 +822,11 @@ impl ThresholdEncryption {
 
     /// Verify decryption share signature
     fn verify_decryption_share(&self, share: &DecryptionShare) -> bool {
-        use ed25519_dalek::{Signature, VerifyingKey};
-
-        if share.signature.len() != 64 {
-            return false;
-        }
-
-        let signature = match Signature::from_slice(&share.signature) {
-            Ok(sig) => sig,
-            Err(_) => return false,
-        };
-
-        let verifying_key = match VerifyingKey::from_bytes(
-            share.validator.as_slice().try_into().unwrap_or(&[0u8; 32]),
-        ) {
-            Ok(key) => key,
-            Err(_) => return false,
-        };
-
         let mut message = Vec::new();
         message.extend_from_slice(&share.nonce.to_le_bytes());
         message.extend_from_slice(&share.share);
 
-        verifying_key.verify(&message, &signature).is_ok()
+        common::crypto::verify_signature(&share.validator, &message, &share.signature).is_ok()
     }
 
     /// Get number of pending encrypted transactions

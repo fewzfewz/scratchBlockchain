@@ -52,7 +52,7 @@ impl UserOperation {
     pub fn to_transaction(&self) -> Transaction {
         Transaction {
             sender: self.sender,
-            public_key: [0; 32],
+            public_key: Vec::new(),
             nonce: self.nonce,
             payload: self.call_data.clone(),
             signature: self.signature.clone(),
@@ -189,7 +189,7 @@ mod tests {
             max_priority_fee_per_gas: 100,
             paymaster: None,
             paymaster_data: vec![],
-            signature: vec![0; 64],
+            signature: vec![0; common::crypto::SIGNATURE_LEN],
         }
     }
 

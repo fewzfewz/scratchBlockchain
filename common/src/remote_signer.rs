@@ -40,9 +40,9 @@ pub const MAX_FRAME: usize = 4 * 1024 * 1024;
 pub struct Request {
     /// Fresh per request; covered by the MAC.
     pub nonce: u64,
-    /// `pubkey`, `sign_consensus`, `sign_header` or `vrf_prove`.
+    /// `pubkey`, `sign_consensus`, `sign_header` or `seed_reveal`.
     pub op: String,
-    /// Hex: signing bytes, JSON header, or VRF input.
+    /// Hex: signing bytes, JSON header, or `remaining` (u64 LE) for a reveal.
     pub data: String,
     /// Hex HMAC-SHA256(key, nonce ‖ op ‖ data).
     pub mac: String,
@@ -193,20 +193,20 @@ pub fn parse_consensus_message(bytes: &[u8]) -> Option<ConsensusMessage<'_>> {
 // One per node, cloned rarely: the size difference does not matter.
 #[allow(clippy::large_enum_variant)]
 pub enum ValidatorSigner {
-    Local(SigningKey),
+    Local(SigningKey, Arc<crate::seed_reveal::RevealCache>),
     Remote(Arc<RemoteSigner>),
 }
 
 impl From<SigningKey> for ValidatorSigner {
     fn from(key: SigningKey) -> Self {
-        ValidatorSigner::Local(key)
+        ValidatorSigner::Local(key, Arc::default())
     }
 }
 
 impl ValidatorSigner {
     pub fn public_key(&self) -> Vec<u8> {
         match self {
-            ValidatorSigner::Local(key) => key.public_key(),
+            ValidatorSigner::Local(key, _) => key.public_key(),
             ValidatorSigner::Remote(remote) => remote.public_key.clone(),
         }
     }
@@ -214,7 +214,7 @@ impl ValidatorSigner {
     /// The key's seed, if it is held in this process.
     pub fn local_key(&self) -> Option<&SigningKey> {
         match self {
-            ValidatorSigner::Local(key) => Some(key),
+            ValidatorSigner::Local(key, _) => Some(key),
             ValidatorSigner::Remote(_) => None,
         }
     }
@@ -222,7 +222,7 @@ impl ValidatorSigner {
     /// Sign vote or proposal signing bytes.
     pub fn sign_consensus(&self, bytes: &[u8]) -> Result<Vec<u8>, String> {
         match self {
-            ValidatorSigner::Local(key) => Ok(key.sign(bytes)),
+            ValidatorSigner::Local(key, _) => Ok(key.sign(bytes)),
             ValidatorSigner::Remote(remote) => remote.call("sign_consensus", bytes),
         }
     }
@@ -230,7 +230,7 @@ impl ValidatorSigner {
     /// Sign a block header (its hash).
     pub fn sign_header(&self, header: &Header) -> Result<Vec<u8>, String> {
         match self {
-            ValidatorSigner::Local(key) => Ok(key.sign(&header.hash())),
+            ValidatorSigner::Local(key, _) => Ok(key.sign(&header.hash())),
             ValidatorSigner::Remote(remote) => {
                 let json = serde_json::to_vec(header).map_err(|e| e.to_string())?;
                 remote.call("sign_header", &json)
@@ -238,19 +238,18 @@ impl ValidatorSigner {
         }
     }
 
-    /// VRF proof for `alpha` (`crate::vrf`).
-    pub fn vrf_prove(&self, alpha: &[u8]) -> Result<Vec<u8>, String> {
+    /// The hash-chain reveal owed when the chain state says `remaining`
+    /// reveals are left (`crate::seed_reveal`). The first call hashes the
+    /// chain (about a second for a full-length chain).
+    pub fn seed_reveal(&self, remaining: u64) -> Result<[u8; 32], String> {
         match self {
-            ValidatorSigner::Local(key) => {
-                let seed: [u8; 32] = key
-                    .to_bytes()
-                    .try_into()
-                    .map_err(|_| "signing key is not a 32-byte seed".to_string())?;
-                crate::vrf::prove(&seed, alpha)
-                    .map(|(proof, _)| proof.to_vec())
-                    .ok_or_else(|| "VRF proof failed".to_string())
-            }
-            ValidatorSigner::Remote(remote) => remote.call("vrf_prove", alpha),
+            ValidatorSigner::Local(key, cache) => cache
+                .reveal(key.seed(), remaining)
+                .ok_or_else(|| "no reveals left".to_string()),
+            ValidatorSigner::Remote(remote) => remote
+                .call("seed_reveal", &remaining.to_le_bytes())?
+                .try_into()
+                .map_err(|_| "signer returned a reveal that is not 32 bytes".to_string()),
         }
     }
 }
@@ -283,7 +282,7 @@ impl RemoteSigner {
             ),
         };
         let key = signer.call("pubkey", &[])?;
-        if key.len() != 32 {
+        if key.len() != crate::crypto::PUBLIC_KEY_LEN {
             return Err(format!("signer returned a {}-byte public key", key.len()));
         }
         signer.public_key = key;
@@ -373,7 +372,7 @@ mod tests {
     #[test]
     fn parses_votes_and_proposals() {
         let _ = set_consensus_chain_id(1);
-        let key = SigningKey::from_bytes(&[3u8; 32]).unwrap();
+        let key = SigningKey::from_seed([3u8; 32]);
         for (step, hash) in [(Step::Prevote, Some([7u8; 32])), (Step::Precommit, None)] {
             let vote = Vote {
                 height: 9,

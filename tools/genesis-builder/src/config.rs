@@ -88,7 +88,13 @@ pub struct ValidatorConfig {
     pub address: String,
     pub stake: String,           // Parse as u128
     pub commission_rate: String, // Stored as string, parsed to f64
+    /// Hex ML-DSA-65 public key.
     pub public_key: String,
+    /// Proposer-seed chain anchor (hex) and length, from `node key-info`.
+    #[serde(default)]
+    pub seed_commitment: String,
+    #[serde(default)]
+    pub seed_chain_length: u64,
     #[serde(default)]
     pub description: Option<String>,
     #[serde(default)]

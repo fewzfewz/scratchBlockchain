@@ -134,8 +134,6 @@ impl NativeExecutor {
         tx: &Transaction,
         state: &mut HashMap<Address, Account>,
     ) -> Result<u64> {
-        use ed25519_dalek::{Signature, Verifier, VerifyingKey};
-
         // 1. Initialize Gas Meter
         let mut gas_meter = crate::gas::GasMeter::new(tx.gas_limit);
 
@@ -146,18 +144,7 @@ impl NativeExecutor {
         gas_meter.consume(tx.payload.len() as u64 * 8)?;
 
         // 4. Verify signature
-        // FIX: Properly verify ed25519 signature using the public key
-        if tx.signature.len() != 64 {
-            return Err(anyhow!("Invalid signature length"));
-        }
-
-        let signature = Signature::from_slice(&tx.signature)
-            .map_err(|e| anyhow!("Invalid signature: {}", e))?;
-
-        let message = tx.hash();
-        let verifying_key = VerifyingKey::from_bytes(&tx.public_key)
-            .map_err(|e| anyhow!("Invalid public key: {}", e))?;
-        if verifying_key.verify(&message, &signature).is_err() {
+        if !tx.verify(&tx.public_key) {
             return Err(anyhow!("Invalid signature"));
         }
         if common::crypto::derive_address_from_public_key(&tx.public_key) != tx.sender {
@@ -251,8 +238,8 @@ pub fn init() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use common::crypto::SigningKey;
     use common::types::{Account, Block, Header, Transaction};
-    use ed25519_dalek::SigningKey;
 
     /// A transfer signed by `signing_key`; `sender` is derived from that key.
     fn create_signed_transaction(
@@ -268,14 +255,14 @@ mod tests {
     }
 
     fn sender_of(signing_key: &SigningKey) -> [u8; 20] {
-        common::crypto::derive_address_from_public_key(&signing_key.verifying_key().to_bytes())
+        common::crypto::derive_address_from_public_key(&signing_key.public_key())
     }
 
     #[test]
     fn test_native_executor_transfer() {
         let executor = NativeExecutor::new();
 
-        let signing_key = SigningKey::from_bytes(&[7u8; 32]);
+        let signing_key = SigningKey::from_seed([7u8; 32]);
         let sender = sender_of(&signing_key);
         let recipient = [2u8; 20];
         let mut state = HashMap::new();
@@ -311,7 +298,7 @@ mod tests {
     fn test_native_executor_insufficient_balance() {
         let executor = NativeExecutor::new();
 
-        let signing_key = SigningKey::from_bytes(&[7u8; 32]);
+        let signing_key = SigningKey::from_seed([7u8; 32]);
         let sender = sender_of(&signing_key);
         let recipient = [2u8; 20];
         let mut state = HashMap::new();
@@ -339,7 +326,7 @@ mod tests {
     fn test_native_executor_invalid_signature() {
         let executor = NativeExecutor::new();
 
-        let signing_key = SigningKey::from_bytes(&[7u8; 32]);
+        let signing_key = SigningKey::from_seed([7u8; 32]);
         let sender = sender_of(&signing_key);
         let recipient = [2u8; 20];
         let mut state = HashMap::new();

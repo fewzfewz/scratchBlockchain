@@ -70,7 +70,10 @@ impl BridgeConfig {
         }
         let mut seen = HashSet::new();
         for r in &self.relayers {
-            let key = decode_fixed::<32>(r).ok_or("relayer key is not 32-byte hex")?;
+            let key = hex::decode(r.trim_start_matches("0x"))
+                .ok()
+                .filter(|k| k.len() == crate::crypto::PUBLIC_KEY_LEN)
+                .ok_or("relayer key is not an ML-DSA-65 public key (hex)")?;
             if !seen.insert(key) {
                 return Err("duplicate relayer".into());
             }
@@ -166,16 +169,15 @@ pub fn attestation_message(chain_id: u64, bridge: &EthBridgeId, lock: &EthLock) 
 
 /// Sign an attestation for one lock.
 pub fn attest(
-    key: &ed25519_dalek::SigningKey,
+    key: &crate::crypto::SigningKey,
     chain_id: u64,
     bridge: &EthBridgeId,
     lock: &EthLock,
 ) -> Attestation {
-    use ed25519_dalek::Signer;
     let msg = attestation_message(chain_id, bridge, lock);
     Attestation {
-        relayer: hex::encode(key.verifying_key().to_bytes()),
-        signature: hex::encode(key.sign(&msg).to_bytes()),
+        relayer: hex::encode(key.public_key()),
+        signature: hex::encode(key.sign(&msg)),
     }
 }
 
@@ -370,9 +372,9 @@ pub struct BurnRecord {
 mod tests {
     use super::*;
 
-    fn config(relayer: &ed25519_dalek::SigningKey) -> BridgeConfig {
+    fn config(relayer: &crate::crypto::SigningKey) -> BridgeConfig {
         BridgeConfig {
-            relayers: vec![hex::encode(relayer.verifying_key().to_bytes())],
+            relayers: vec![hex::encode(relayer.public_key())],
             threshold: 1,
             eth_chain_id: 11155111,
             eth_bridge: format!("0x{}", hex::encode([9u8; 20])),
@@ -383,8 +385,8 @@ mod tests {
 
     #[test]
     fn attestation_round_trip_and_set_membership() {
-        let relayer = ed25519_dalek::SigningKey::from_bytes(&[4; 32]);
-        let outsider = ed25519_dalek::SigningKey::from_bytes(&[5; 32]);
+        let relayer = crate::crypto::SigningKey::from_seed([4; 32]);
+        let outsider = crate::crypto::SigningKey::from_seed([5; 32]);
         let config = config(&relayer);
         let bridge = config.eth_side().unwrap();
         let lock = EthLock {
@@ -422,13 +424,19 @@ mod tests {
 
     #[test]
     fn config_validation() {
-        let relayer = ed25519_dalek::SigningKey::from_bytes(&[4; 32]);
+        let relayer = crate::crypto::SigningKey::from_seed([4; 32]);
         let mut c = config(&relayer);
         assert!(c.validate().is_ok());
         c.eth_bridge = String::new();
         assert!(c.validate().is_err());
         let mut c = config(&relayer);
+        c.relayers.push(hex::encode(
+            crate::crypto::SigningKey::from_seed([6; 32]).public_key(),
+        ));
         c.relayers.push(hex::encode([6u8; 32]));
+        // A key that is not ML-DSA-65 is refused.
+        assert!(c.validate().is_err());
+        c.relayers.pop();
         // 1 of 2 is not a majority.
         assert!(c.validate().is_err());
         c.threshold = 2;

@@ -102,7 +102,7 @@ impl TransactionValidator {
     }
 }
 
-/// Authenticate a transaction and return the signer's Ed25519 public key.
+/// Authenticate a transaction (ML-DSA-65 signature by `tx.public_key`).
 ///
 /// The signature must be over `tx.hash()` by `tx.public_key`, and `sender` must
 /// be the address derived from that key. `chain_id` is required, because a tx
@@ -110,7 +110,7 @@ impl TransactionValidator {
 ///
 /// Every executor branch (native, EVM, WASM, governance) must call this before
 /// trusting `tx.sender`.
-pub fn verify_tx_signature(tx: &Transaction, expected_chain_id: u64) -> Result<[u8; 32]> {
+pub fn verify_tx_signature(tx: &Transaction, expected_chain_id: u64) -> Result<()> {
     match tx.chain_id {
         Some(id) if id == expected_chain_id => {}
         other => {
@@ -122,19 +122,18 @@ pub fn verify_tx_signature(tx: &Transaction, expected_chain_id: u64) -> Result<[
         }
     }
 
-    let public_key = tx.public_key;
     if !signature_ok(tx) {
         return Err(anyhow!("Invalid signature"));
     }
 
-    if crate::crypto::derive_address_from_public_key(&public_key) != tx.sender {
+    if crate::crypto::derive_address_from_public_key(&tx.public_key) != tx.sender {
         return Err(anyhow!("Public key does not match sender"));
     }
 
-    Ok(public_key)
+    Ok(())
 }
 
-/// Ed25519 checks already done, so a transaction is verified once per node
+/// Signature checks already done, so a transaction is verified once per node
 /// instead of at RPC submit, mempool admission, gossip validation, proposal
 /// validation and execution. Keyed by a hash of the signed message *and* the
 /// signature, so a transaction re-signed (or tampered) never hits the cache.
@@ -184,21 +183,21 @@ fn signature_ok(tx: &Transaction) -> bool {
 #[cfg(test)]
 mod signature_tests {
     use super::*;
-    use ed25519_dalek::{Signer, SigningKey};
+    use crate::crypto::SigningKey;
 
     fn signed_tx(key: &SigningKey, chain_id: Option<u64>) -> Transaction {
-        let public_key = key.verifying_key().to_bytes();
+        let public_key = key.public_key();
         let sender = crate::crypto::derive_address_from_public_key(&public_key);
         let mut tx = Transaction::simple_transfer(sender, [2u8; 20], 5, 0, 1);
         tx.chain_id = chain_id;
         tx.public_key = public_key;
-        tx.signature = key.sign(&tx.hash()).to_bytes().to_vec();
+        tx.signature = key.sign(&tx.hash());
         tx
     }
 
     #[test]
     fn cached_signature_does_not_cover_a_tampered_one() {
-        let key = SigningKey::from_bytes(&[42u8; 32]);
+        let key = SigningKey::from_seed([42u8; 32]);
         let tx = signed_tx(&key, Some(1));
         assert!(verify_tx_signature(&tx, 1).is_ok()); // now cached
         let mut forged = tx.clone();
@@ -212,35 +211,32 @@ mod signature_tests {
 
     #[test]
     fn accepts_valid_signature() {
-        let key = SigningKey::from_bytes(&[3u8; 32]);
+        let key = SigningKey::from_seed([3u8; 32]);
         let tx = signed_tx(&key, Some(1));
-        assert_eq!(
-            verify_tx_signature(&tx, 1).unwrap(),
-            key.verifying_key().to_bytes()
-        );
+        assert!(verify_tx_signature(&tx, 1).is_ok());
     }
 
     #[test]
     fn rejects_forged_sender() {
-        let key = SigningKey::from_bytes(&[3u8; 32]);
+        let key = SigningKey::from_seed([3u8; 32]);
         let mut tx = signed_tx(&key, Some(1));
         tx.sender = [9u8; 20];
-        tx.signature = key.sign(&tx.hash()).to_bytes().to_vec();
+        tx.signature = key.sign(&tx.hash());
         assert!(verify_tx_signature(&tx, 1).is_err());
     }
 
     #[test]
     fn rejects_bad_signature_and_missing_key() {
-        let key = SigningKey::from_bytes(&[3u8; 32]);
+        let key = SigningKey::from_seed([3u8; 32]);
         let mut tx = signed_tx(&key, Some(1));
         tx.signature[0] ^= 0xFF;
         assert!(verify_tx_signature(&tx, 1).is_err());
 
         // Swapping in another key breaks the sender binding even if it signs.
-        let other = SigningKey::from_bytes(&[4u8; 32]);
+        let other = SigningKey::from_seed([4u8; 32]);
         let mut swapped = signed_tx(&key, Some(1));
-        swapped.public_key = other.verifying_key().to_bytes();
-        swapped.signature = other.sign(&swapped.hash()).to_bytes().to_vec();
+        swapped.public_key = other.public_key();
+        swapped.signature = other.sign(&swapped.hash());
         assert!(verify_tx_signature(&swapped, 1).is_err());
     }
 
@@ -248,7 +244,7 @@ mod signature_tests {
     fn signature_does_not_survive_chain_id_stripping() {
         // Old encoding: dropping chain_id and appending its 8 bytes to the
         // payload produced the same hash, so the signature stayed valid.
-        let key = SigningKey::from_bytes(&[3u8; 32]);
+        let key = SigningKey::from_seed([3u8; 32]);
         let tx = signed_tx(&key, Some(1));
         let mut stripped = tx.clone();
         stripped.chain_id = None;
@@ -259,7 +255,7 @@ mod signature_tests {
 
     #[test]
     fn rejects_wrong_or_missing_chain_id() {
-        let key = SigningKey::from_bytes(&[3u8; 32]);
+        let key = SigningKey::from_seed([3u8; 32]);
         assert!(verify_tx_signature(&signed_tx(&key, Some(2)), 1).is_err());
         assert!(verify_tx_signature(&signed_tx(&key, None), 1).is_err());
     }
@@ -281,9 +277,9 @@ mod tests {
         Transaction {
             sender: [1; 20],
             nonce,
-            public_key: [0; 32],
+            public_key: Vec::new(),
             payload: vec![],
-            signature: vec![0; 64],
+            signature: vec![0; crate::crypto::SIGNATURE_LEN],
             gas_limit,
             max_fee_per_gas: max_fee,
             max_priority_fee_per_gas: max_fee / 10,

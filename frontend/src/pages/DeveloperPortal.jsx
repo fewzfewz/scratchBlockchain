@@ -156,7 +156,7 @@ const result = await client.sendTransaction(tx);`} />
               </div>
               <div className="grid md:grid-cols-3 gap-4">
                 {[
-                  { icon: Wallet, title: 'Wallet', desc: 'Generate, import, and sign transactions with Ed25519 keys.', chip: 'from-blue-600 to-cyan-600' },
+                  { icon: Wallet, title: 'Wallet', desc: 'Generate, import, and sign transactions with ML-DSA-65 (post-quantum) keys.', chip: 'from-blue-600 to-cyan-600' },
                   { icon: Terminal, title: 'Client', desc: 'Full RPC coverage: blocks, transactions, and accounts.', chip: 'from-emerald-600 to-teal-600' },
                   { icon: FileCode, title: 'Governance', desc: 'Proposals, voting, and treasury via SDK methods.', chip: 'from-violet-600 to-purple-600' },
                 ].map(({ icon: Icon, title, desc, chip }) => (

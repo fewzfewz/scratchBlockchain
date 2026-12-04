@@ -1,4 +1,9 @@
-"""Ed25519 wallet helpers for signed Nebula transactions (requires PyNaCl)."""
+"""ML-DSA-65 (post-quantum, NIST FIPS 204) wallet helpers for signed Nebula
+transactions (requires dilithium-py).
+
+A private key is its 32-byte FIPS 204 seed; the 1,952-byte public key is
+derived from it. Signatures (3,309 bytes) use an empty context and the
+deterministic variant, byte-identical to the node's own signer."""
 
 from __future__ import annotations
 
@@ -7,17 +12,22 @@ import json
 import struct
 from typing import Any
 
+import os
+
 try:
-    import nacl.signing
+    from dilithium_py.ml_dsa import ML_DSA_65
 except ImportError as exc:  # pragma: no cover
     raise ImportError(
-        "Install PyNaCl for signing: pip install 'nebula-chain-sdk[signing]'"
+        "Install dilithium-py for signing: pip install 'nebula-chain-sdk[signing]'"
     ) from exc
 
 from nebula.client import NebulaClient
 
 
-TX_DOMAIN = b"NEBULA_TX_V2"
+TX_DOMAIN = b"NEBULA_TX_V3"
+SEED_SECRET_DOMAIN = b"NEBULA_REVEAL_SECRET_V1"
+SEED_STEP_DOMAIN = b"NEBULA_REVEAL_STEP_V1"
+DEFAULT_SEED_CHAIN_LEN = 1 << 22
 
 
 def _sha256(data: bytes) -> bytes:
@@ -28,15 +38,32 @@ def derive_address(public_key: bytes) -> str:
     return "0x" + _sha256(public_key)[-20:].hex()
 
 
+def seed_commitment(key_seed: bytes, length: int = DEFAULT_SEED_CHAIN_LEN) -> str:
+    """Anchor of a validator's proposer-seed hash chain (as ``node key-info``).
+
+    Hashes ``length`` times: slow in pure Python for the default length
+    (tens of seconds); ``node key-info`` computes the same value faster.
+    """
+    x = _sha256(SEED_SECRET_DOMAIN + key_seed + struct.pack("<Q", 0))
+    for _ in range(length):
+        x = _sha256(SEED_STEP_DOMAIN + x)
+    return x.hex()
+
+
 class Wallet:
     def __init__(self, secret_key: bytes):
-        self._signing = nacl.signing.SigningKey(secret_key)
-        self.public_key = bytes(self._signing.verify_key)
+        if len(secret_key) != 32:
+            raise ValueError("an ML-DSA key seed is 32 bytes")
+        self.seed = bytes(secret_key)
+        self.public_key, self._secret = ML_DSA_65.key_derive(self.seed)
         self.address = derive_address(self.public_key)
 
     @classmethod
     def generate(cls) -> "Wallet":
-        return cls(nacl.signing.SigningKey.generate().encode())
+        return cls(os.urandom(32))
+
+    def sign(self, message: bytes) -> bytes:
+        return ML_DSA_65.sign(self._secret, message, deterministic=True)
 
     @staticmethod
     def hash_tx(tx: dict[str, Any]) -> bytes:
@@ -51,6 +78,7 @@ class Wallet:
             TX_DOMAIN,
             bytes(tx["sender"][:20]),
             u64(tx["nonce"]),
+            u64(len(tx["public_key"])),
             bytes(tx["public_key"]),
             u64(len(payload)),
             payload,
@@ -69,7 +97,7 @@ class Wallet:
     def sign_tx(self, tx: dict[str, Any]) -> dict[str, Any]:
         """Set ``public_key`` and ``signature`` on a node-format tx dict."""
         tx["public_key"] = list(self.public_key)
-        tx["signature"] = list(self._signing.sign(self.hash_tx(tx)).signature)
+        tx["signature"] = list(self.sign(self.hash_tx(tx)))
         return tx
 
     def submit_governance_action(

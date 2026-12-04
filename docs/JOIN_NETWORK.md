@@ -14,7 +14,7 @@ testnet (`numeric_chain_id = 1`).
 The validators are Render *private services*: nothing outside Render can dial
 them. Render exposes only HTTP(S) publicly, so the seed accepts P2P over
 WebSocket on its public HTTPS port and relays gossip and block sync between
-outside nodes and the validators. Noise still authenticates every peer end to
+outside nodes and the validators. The post-quantum transport (`pq_secure`) still encrypts and authenticates every peer end to
 end; the TLS proxy cannot read or forge messages.
 
 If the seed's hostname differs (Render appends a suffix when a name is taken),
@@ -128,7 +128,11 @@ snapshot is read between blocks).
 2. Fund the key's address: at least **1 NBL** of stake plus fees (testnet:
    the faucet page).
 3. On **Validators → Onboard**, choose a commission and **Register**. This
-   sends a signed `register_validator` transaction.
+   sends a signed `register_validator` transaction. It includes the seed
+   commitment for the proposer-schedule hash chain, derived from the same
+   key (`node key-info --key <file>` prints it; see
+   [POST_QUANTUM.md](POST_QUANTUM.md)). The page computes it in the
+   browser, which takes a few seconds.
 4. The validator set changes at epoch boundaries (every 20 blocks, about a
    minute). Then your node starts voting and proposing.
 

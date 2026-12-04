@@ -22,7 +22,30 @@ LOADGEN_FUNDER_KEY=<64-hex seed of a funded account> target/release/loadgen \
 
 Each node's `api.rate_limit` (requests per minute per IP) must allow the rate, or submissions get HTTP 429. Use `--seed` to pick a different set of sending accounts. Re-using a seed re-uses already funded accounts.
 
-## Results (December 2026)
+## Results with post-quantum signatures (ML-DSA-65, December 2026)
+
+A transfer is now about 5.4 KB on the wire, so a 4 MiB block holds about
+753 transfers. That is below the 1,428 the gas limit allows, so **block
+bytes are the limit**. Same setup as below (4 validators on one laptop,
+release build, 600 accounts, 4 endpoints, 3 s block time). The laptop was
+under memory and disk pressure (97% full disk, 3 GB of swap in use).
+
+| Offered | Included | p50 latency | p95 latency | Mean block interval | Txs/block (mean / max) | Notes |
+|---|---|---|---|---|---|---|
+| 200 tx/s | 177 tx/s (all 9,001) | 5.8 s | 10.4 s | 4.2 s | 692 / 753 | everything included |
+| 400 tx/s | 147–162 tx/s | 25 s | 40–48 s | 5.0–5.5 s | 753 / 753 | saturated; the full mempool refused about 2,000 |
+
+**Sustained capacity is about 150–175 transfers/s.** What changed to get
+there (see [`docs/POST_QUANTUM.md`](../../docs/POST_QUANTUM.md)):
+- **BFT safety state:** the per-vote write was a 29 MB JSON fsync of the
+  locked block. It is now 250 bytes, and blocks are written once. Before
+  this fix: 42–91 tx/s with 10–22 s intervals.
+- **Block size:** 4 MiB. With 8 MiB blocks the interval rose to 11 s and
+  throughput fell to 154 tx/s.
+- **Base fee:** now rises with byte-full blocks. From 187M to 1.02G over 15
+  full blocks, while the gas used was only 53% of the limit.
+
+## Results with Ed25519 (before the post-quantum change)
 
 **Setup:**
 - 4 validators on one machine (localhost, release build);

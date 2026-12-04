@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+### Post-quantum cryptography (Dec 2026) — STORAGE_FORMAT 6, network reset
+- **Signatures:** ML-DSA-65 (FIPS 204) replaces Ed25519 for transactions, votes, proposals, headers, evidence, bridge mint attestations and the remote signer. Keys are 32-byte seeds; all addresses change. `NEBULA_TX_V3`, `NEBULA_HEADER_V4`.
+- **Proposer randomness:** a hash-chain reveal (SHA-256) replaces the Ed25519 ECVRF. Validators register `seed_commitment` and `seed_chain_length` (`node key-info`).
+- **P2P:** `/nebula/pq/1.0.0` (ML-KEM-768 key exchange, ChaCha20-Poly1305) replaces Noise; gossip messages are content-addressed instead of Ed25519-signed.
+- **Tuning:** 4 MiB blocks, base fee follows bytes as well as gas, a 250-byte per-vote safety-state write (blocks stored once), proposer-only block gossip, larger yamux window, event-channel slots reserved for consensus. Measured: about 175 transfers/s on a local 4-validator cluster.
+- **Clients:** the web app, the JS SDK (`@noble/post-quantum`) and the Python SDK (`dilithium-py`) sign byte-identically to the node.
+- Still classical: libp2p peer IDs and the Ethereum bridge contract (ECDSA). See `docs/POST_QUANTUM.md`.
+
 ### SDK & developer docs (Aug 2026)
 - SDK `HttpProvider` aligned to all 32 node RPC routes
 - `ModularClient`: tx history, WASM, faucet, validators, MEV, AA methods

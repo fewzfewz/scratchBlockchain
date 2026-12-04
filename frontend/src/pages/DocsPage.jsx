@@ -285,7 +285,7 @@ export default function DocsPage() {
               <div className="grid md:grid-cols-3 gap-4">
                 {[
                   { icon: Zap, title: 'High Performance', desc: 'Sub-second finality and about 9k transfers per second of execution per core.' },
-                  { icon: Shield, title: 'Secure', desc: 'Ed25519 signatures, BFT finality and a verified state root in every block.' },
+                  { icon: Shield, title: 'Secure', desc: 'Post-quantum ML-DSA-65 signatures, BFT finality and a verified state root in every block.' },
                   { icon: Layers, title: 'Modular', desc: 'Separate consensus, execution, storage and networking layers. (Data availability sampling and ZK proofs are not implemented yet.)' },
                 ].map(({ icon: Icon, title, desc }) => (
                   <div key={title} className="p-5 rounded-xl glass-strong hover:-translate-y-0.5 hover:shadow-lg hover:shadow-blue-500/5 transition-all">
@@ -413,10 +413,10 @@ done`} />
           {activeSection === 'accounts' && (
             <section className="animate-slide-up">
               <h2 className="text-2xl font-bold text-slate-900 dark:text-white mb-4">Accounts</h2>
-              <p className="text-slate-600 dark:text-slate-400 mb-6">Nebula uses Ed25519 key pairs for account identity. Addresses are derived from the public key.</p>
+              <p className="text-slate-600 dark:text-slate-400 mb-6">Nebula uses post-quantum ML-DSA-65 (NIST FIPS 204) key pairs for account identity. Addresses are derived from the public key.</p>
 
               <h3 className="text-lg font-semibold text-slate-800 dark:text-white mb-2">Key Format</h3>
-              <p className="text-sm text-slate-600 dark:text-slate-400 mb-3">Each account is identified by a 20-byte address (truncated SHA-256 hash of the Ed25519 public key). The full 32-byte public key is used for signature verification.</p>
+              <p className="text-sm text-slate-600 dark:text-slate-400 mb-3">Each account is identified by a 20-byte address (truncated SHA-256 hash of the ML-DSA-65 public key). The full 1,952-byte public key is used for signature verification.</p>
               <CodeBlock lang="text" code={`Public key:  0x02aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899 (32 bytes)
 Address:      0x742d35Cc6634C0532925a3b844Bc9e7595f2bD18 (20 bytes)
 Private key:  0xdeadbeef... (64 bytes, keep secret!)`} />
@@ -453,7 +453,7 @@ Private key:  0xdeadbeef... (64 bytes, keep secret!)`} />
           {activeSection === 'transactions' && (
             <section className="animate-slide-up">
               <h2 className="text-2xl font-bold text-slate-900 dark:text-white mb-4">Transactions</h2>
-              <p className="text-slate-600 dark:text-slate-400 mb-6">Nebula uses an EIP-1559 style transaction format with Ed25519 signatures.</p>
+              <p className="text-slate-600 dark:text-slate-400 mb-6">Nebula uses an EIP-1559 style transaction format with ML-DSA-65 signatures.</p>
 
               <h3 className="text-lg font-semibold text-slate-800 dark:text-white mb-2">Transaction Fields</h3>
               <div className="overflow-x-auto mb-6 rounded-2xl glass-strong">
@@ -476,7 +476,7 @@ Private key:  0xdeadbeef... (64 bytes, keep secret!)`} />
                       ['max_priority_fee_per_gas', 'u128', 'Maximum tip for validators (wei)'],
                       ['payload', 'bytes', 'Calldata (for contract calls) or bytecode (for deploy)'],
                       ['chain_id', 'u64', 'Chain identifier (prevents cross-chain replay)'],
-                      ['signature', '[u8; 64]', 'Ed25519 signature over the tx hash'],
+                      ['signature', 'bytes (3,309)', 'ML-DSA-65 signature over the tx hash'],
                     ].map(([field, type, desc]) => (
                       <tr key={field} className="border-b border-slate-100 dark:border-slate-700/50">
                         <td className="py-2 font-mono text-xs">{field}</td>

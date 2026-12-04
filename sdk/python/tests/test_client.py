@@ -10,7 +10,7 @@ def test_wallet_generate_and_hash():
     wallet = Wallet.generate()
     assert wallet.address.startswith("0x")
     assert len(wallet.address) == 42
-    assert len(wallet.public_key) == 32
+    assert len(wallet.public_key) == 1952
 
     tx = {
         "sender": list(bytes.fromhex(wallet.address[2:])),

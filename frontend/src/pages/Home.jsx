@@ -408,7 +408,7 @@ docker run -d -p 26656:26656 -p 8545:8545 \\
         <h2 className="text-2xl font-semibold text-slate-900 dark:text-white mb-6">Start in three steps</h2>
         <ol className="grid md:grid-cols-3 gap-4">
           {[
-            { n: 1, to: '/wallet', title: 'Create a wallet', desc: 'Generate an Ed25519 keypair locally in your browser.', done: hasWallet },
+            { n: 1, to: '/wallet', title: 'Create a wallet', desc: 'Generate a post-quantum ML-DSA-65 key pair locally in your browser.', done: hasWallet },
             { n: 2, to: '/faucet', title: 'Claim test NBL', desc: 'Get free NBL from the live faucet in under two seconds.' },
             { n: 3, to: '/defi', title: 'Stake, swap, or deploy', desc: 'Provide AMM liquidity, delegate to validators, or launch contracts.' },
           ].map(({ n, to, title, desc, done }) => (

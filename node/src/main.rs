@@ -44,7 +44,7 @@ use common::crypto::SigningKey;
 use common::traits::Consensus;
 use common::types::Block;
 
-use consensus::bft::{BftEngine, BftEvent, BftSafetyState};
+use consensus::bft::{BftEngine, BftEvent};
 use consensus::slashing::{SlashingConfig, SlashingTracker};
 use consensus::{EnhancedConsensus, FinalityGadget, ValidatorInfo};
 
@@ -105,6 +105,20 @@ enum Commands {
             default_value = "validator_key.json"
         )]
         output: PathBuf,
+    },
+
+    /// Print a key file's public key, address and seed commitment, as JSON
+    /// fields for a genesis validator entry (`public_key`,
+    /// `seed_commitment`, `seed_chain_length`)
+    KeyInfo {
+        #[arg(long, help = "Key file", default_value = "validator_key.json")]
+        key: PathBuf,
+        #[arg(
+            long,
+            help = "Seed reveals to commit to",
+            default_value_t = common::seed_reveal::DEFAULT_CHAIN_LEN
+        )]
+        chain_length: u64,
     },
 
     /// Submit a transaction to the node
@@ -173,16 +187,6 @@ enum Commands {
     },
 }
 
-/// BFT state persisted for crash recovery: the lock and the signing
-/// watermark. Written (atomically) before every signed vote or proposal is
-/// broadcast, so a restarted validator cannot vote against its lock or sign
-/// twice for the same height/round/step.
-#[derive(serde::Serialize, serde::Deserialize)]
-struct BftPersistedState {
-    safety: BftSafetyState,
-    last_saved: u64,
-}
-
 /// Blocks `start_height..` (at most `limit`, clamped to `1..=SYNC_BATCH_SIZE`)
 /// for a sync response, kept under the sync codec's message limit.
 /// Sync requests served at once. Each holds a blocking-pool thread while it
@@ -245,38 +249,6 @@ fn read_blocks_for_sync(
         blocks.push(data);
     }
     Ok(blocks)
-}
-
-/// Load persisted BFT safety state. A missing file yields `None` (first
-/// start). A file that exists but cannot be read or parsed is an error: it
-/// holds the signing watermark, and starting without it could make this
-/// validator sign a second, conflicting vote for a height it already voted
-/// on (a slashable double sign). The operator must fix or deliberately
-/// remove the file.
-fn load_bft_state(path: &PathBuf) -> Result<Option<BftSafetyState>, String> {
-    let content = match fs::read_to_string(path) {
-        Ok(content) => content,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => {
-            return Err(format!(
-                "cannot read BFT safety state at {}: {}",
-                path.display(),
-                e
-            ))
-        }
-    };
-    serde_json::from_str::<BftPersistedState>(&content)
-        .map(|state| Some(state.safety))
-        .map_err(|e| {
-            format!(
-                "BFT safety state at {} is unreadable ({}). Refusing to start: \
-                 without it this validator could double-sign. Restore the file, or \
-                 delete it only if you are certain this key has not signed at the \
-                 current chain height.",
-                path.display(),
-                e
-            )
-        })
 }
 
 /// Node statistics
@@ -347,7 +319,7 @@ struct Node {
     // Transaction pool (mempool + MEV + account abstraction)
     tx_pool: Arc<TxPool>,
     /// This validator's key, used to sign double-sign evidence transactions.
-    evidence_key: ed25519_dalek::SigningKey,
+    evidence_key: common::crypto::SigningKey,
     /// Validators whose double signing we already reported on chain.
     reported_equivocators: std::collections::HashSet<Vec<u8>>,
     /// (height, block hash) of proposals that passed validation. The
@@ -495,6 +467,28 @@ impl Node {
                     )
                     .into());
                 }
+                // Every validator needs an ML-DSA key and a seed chain to
+                // propose with.
+                let public_key = hex::decode(v.public_key.trim_start_matches("0x"))
+                    .ok()
+                    .filter(|k| k.len() == common::crypto::PUBLIC_KEY_LEN)
+                    .ok_or_else(|| {
+                        format!(
+                            "genesis validator 0x{}: public_key is not an ML-DSA-65 key",
+                            hex::encode(v.address)
+                        )
+                    })?;
+                let anchor =
+                    node::seed_state::parse_registration(&v.seed_commitment, v.seed_chain_length)
+                        .map_err(|e| {
+                        format!(
+                            "genesis validator 0x{}: {} (run `node key-gen` for the values)",
+                            hex::encode(v.address),
+                            e
+                        )
+                    })?;
+                node::seed_state::register(&state_trie, &public_key, anchor, v.seed_chain_length)
+                    .await?;
             }
             // Initialize genesis validators in state trie (for /validators RPC)
             let validator_infos: Vec<serde_json::Value> = genesis_config
@@ -743,7 +737,7 @@ impl Node {
             };
             engine.set_schedule_seed(tip_seed);
         }
-        if let Some(saved) = load_bft_state(&bft_state_path)? {
+        if let Some(saved) = node::bft_persist::BftStateStore::new(bft_state_path.clone()).load()? {
             info!(
                 "🔐 Restored BFT safety state (last signed {:?}, locked: {})",
                 saved.last_signed,
@@ -957,7 +951,7 @@ impl Node {
                 .to_bytes()
                 .try_into()
                 .map_err(|_| "evidence key is not a 32-byte Ed25519 seed")?;
-            ed25519_dalek::SigningKey::from_bytes(&seed)
+            common::crypto::SigningKey::from_seed(seed)
         };
         let block_time = Duration::from_millis(config.consensus.block_time_ms);
         Ok(Self {
@@ -1160,10 +1154,21 @@ impl Node {
                     warn!("Validator set sync failed: {}", e);
                 }
 
-                // Broadcast block
-                self.network_cmd_sender
-                    .send(NetworkCommand::BroadcastBlock(block))
-                    .await?;
+                // Gossip the committed block for full nodes. Only its
+                // proposer publishes it: every validator already holds it
+                // (from the proposal), and gossipsub forwards the one copy
+                // through the mesh. Four validators each publishing a
+                // multi-megabyte post-quantum block would quadruple the
+                // traffic that votes queue behind.
+                let ours = {
+                    let producer = self.block_producer.lock().await;
+                    block.header.proposer == producer.public_key()
+                };
+                if ours {
+                    self.network_cmd_sender
+                        .send(NetworkCommand::BroadcastBlock(block))
+                        .await?;
+                }
             }
 
             BftEvent::NewRound(height, round) => {
@@ -1201,6 +1206,25 @@ impl Node {
                         Ok(hash) => producer.next_validators_hash = hash,
                         Err(e) => {
                             warn!("Cannot compute the next validator set: {}", e);
+                            return Ok(());
+                        }
+                    }
+                    match node::seed_state::get(&self.state_trie, &producer.public_key()).await {
+                        Ok(Some(state)) if state.remaining > 0 => {
+                            producer.seed_remaining = state.remaining;
+                            if state.remaining < 10_000 {
+                                warn!(
+                                    "🎲 Only {} seed reveals left: register a new seed chain",
+                                    state.remaining
+                                );
+                            }
+                        }
+                        Ok(_) => {
+                            warn!("No seed reveals left for this validator; cannot propose");
+                            return Ok(());
+                        }
+                        Err(e) => {
+                            warn!("Cannot read our seed commitment: {}", e);
                             return Ok(());
                         }
                     }
@@ -1364,11 +1388,20 @@ impl Node {
                                     Err("next_validators_hash does not match our next validator set"
                                         .to_string())
                                 }
-                                Ok(_) => self.validate_proposed_block(
-                                    &proposal.block,
-                                    &validator_keys,
-                                    engine_height,
-                                ),
+                                Ok(_) => match node::seed_state::commitment_for(
+                                    &self.state_trie,
+                                    &proposal.block.header.proposer,
+                                )
+                                .await
+                                {
+                                    Ok(commitment) => self.validate_proposed_block(
+                                        &proposal.block,
+                                        &validator_keys,
+                                        engine_height,
+                                        &commitment,
+                                    ),
+                                    Err(e) => Err(e),
+                                },
                                 Err(e) => Err(e),
                             };
                             self.metrics
@@ -1506,6 +1539,7 @@ impl Node {
         block: &Block,
         validator_keys: &[Vec<u8>],
         height: u64,
+        seed_commitment: &[u8; 32],
     ) -> Result<(), String> {
         // Rewards and block stats credit `header.proposer`, the validator
         // that built and signed the block (checked in validate_block). It
@@ -1533,6 +1567,7 @@ impl Node {
             &parent_validators,
             height.saturating_sub(1),
             &state_root,
+            seed_commitment,
             self.chain_id,
             self.max_gas_per_block,
         )
@@ -1653,9 +1688,11 @@ impl Node {
                 format!("block {} is not signed by its proposer", block.header.slot).into(),
             );
         }
-        // The proposer's VRF proof seeds the next height's schedule.
+        // The proposer's hash-chain reveal seeds the next height's schedule.
         let parent_seed = latest_block(&self.chain_store)?.header.schedule_seed();
-        block.header.verify_seed_proof(&parent_seed)?;
+        let commitment =
+            node::seed_state::commitment_for(&self.state_trie, &block.header.proposer).await?;
+        block.header.verify_seed(&parent_seed, &commitment)?;
         let proposer = block.header.proposer.to_vec();
 
         let started = Instant::now();
@@ -1738,6 +1775,10 @@ impl Node {
         let cert_set = serde_json::to_vec(&self.get_validator_list().await?)?;
         self.staged
             .put(storage::ColumnFamily::State, CERT_SET_KEY, &cert_set)?;
+
+        // The proposer's seed reveal opens its commitment (checked before
+        // staging); the commitment moves to the reveal.
+        node::seed_state::apply(&self.state_trie, &block.header).await?;
 
         // Epoch rotation and matured unbonding, before the block's own
         // transactions (so the next set is fixed by the state before it).
@@ -2412,9 +2453,8 @@ impl Node {
         offender: &[u8],
         height: u64,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let address = common::crypto::derive_address_from_public_key(
-            &self.evidence_key.verifying_key().to_bytes(),
-        );
+        let address =
+            common::crypto::derive_address_from_public_key(&self.evidence_key.public_key());
         let (_, onchain) = node::accounts::load(&self.chain_store, &address);
         let pending = self
             .tx_pool
@@ -2426,7 +2466,7 @@ impl Node {
         let mut tx = common::types::Transaction {
             sender: address,
             nonce: onchain + pending,
-            public_key: [0; 32],
+            public_key: Vec::new(),
             payload: payload.clone(),
             signature: vec![],
             // Every tx pays intrinsic gas for its payload.
@@ -2450,36 +2490,12 @@ impl Node {
         Ok(())
     }
 
-    /// Persist BFT state to disk
+    /// Persist BFT safety state (`node::bft_persist`) before a vote or
+    /// proposal leaves the node.
     async fn persist_bft_state(&self) -> Result<(), Box<dyn std::error::Error>> {
         let safety = self.bft_engine.lock().await.safety_state();
-        let state = BftPersistedState {
-            safety,
-            last_saved: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs(),
-        };
-
-        // Write-then-rename so a crash mid-write never leaves a torn file.
-        let content = serde_json::to_vec(&state)?;
-        let tmp = self.bft_state_path.with_extension("json.tmp");
-        {
-            use std::io::Write;
-            let mut file = fs::File::create(&tmp)?;
-            file.write_all(&content)?;
-            file.sync_all()?;
-        }
-        fs::rename(&tmp, &self.bft_state_path)?;
-        // The rename is durable only once the directory entry is synced.
-        if let Some(dir) = self.bft_state_path.parent() {
-            let dir = if dir.as_os_str().is_empty() {
-                std::path::Path::new(".")
-            } else {
-                dir
-            };
-            fs::File::open(dir)?.sync_all()?;
-        }
+        let store = node::bft_persist::BftStateStore::new(self.bft_state_path.clone());
+        tokio::task::spawn_blocking(move || store.save(&safety)).await??;
         Ok(())
     }
 
@@ -2543,7 +2559,7 @@ fn load_or_generate_key(key_path: &PathBuf) -> Result<SigningKey, Box<dyn std::e
         let key_data = serde_json::json!({
             "secret_key": hex::encode(signing_key.to_bytes()),
             "public_key": hex::encode(signing_key.public_key()),
-            "key_type": "ed25519",
+            "key_type": common::crypto::SCHEME,
         });
         fs::write(key_path, serde_json::to_string_pretty(&key_data)?)?;
         Ok(signing_key)
@@ -2690,12 +2706,40 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let key_data = serde_json::json!({
                 "secret_key": hex::encode(signing_key.to_bytes()),
                 "public_key": hex::encode(&public_key),
-                "key_type": "ed25519",
+                "key_type": common::crypto::SCHEME,
             });
 
             fs::write(&output, serde_json::to_string_pretty(&key_data)?)?;
             info!("✅ Keypair saved to {:?}", output);
             println!("Public Key: {}", hex::encode(&public_key));
+            println!(
+                "Run `node key-info --key {}` for its genesis entry (seed commitment).",
+                output.display()
+            );
+        }
+
+        Commands::KeyInfo { key, chain_length } => {
+            let text = fs::read_to_string(&key)?;
+            let json: serde_json::Value = serde_json::from_str(&text)?;
+            let secret = json["secret_key"]
+                .as_str()
+                .ok_or("key file has no secret_key")?;
+            let signing_key = SigningKey::from_bytes(&hex::decode(secret.trim())?)
+                .map_err(|e| format!("bad key: {}", e))?;
+            let public_key = signing_key.public_key();
+            let chain = common::seed_reveal::RevealChain::for_key(signing_key.seed(), chain_length);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "address": format!(
+                        "0x{}",
+                        hex::encode(common::crypto::derive_address_from_public_key(&public_key))
+                    ),
+                    "public_key": hex::encode(&public_key),
+                    "seed_commitment": hex::encode(chain.anchor()),
+                    "seed_chain_length": chain_length,
+                }))?
+            );
         }
 
         Commands::SubmitTx { payload, rpc_url } => {

@@ -1,8 +1,8 @@
 import { useState, useEffect } from 'react'
-import nacl from 'tweetnacl'
 import { Shield, Zap, Send, RefreshCw, Unlock } from 'lucide-react'
 import { Page, PageHeader, Card, Field, Button, Notice, Tabs, Stat, inputClass } from '../components/ui.jsx'
 import {
+  signBytes,
   getApiUrl, walletAddress, loadWalletKeyPair, fromHex, toHex,
   submitUserOperation, mevCommit, mevReveal, fetchPendingUserOps,
   fetchBalance, signTx, txHash, nblToWei, shorten,
@@ -91,7 +91,7 @@ export default function AdvancedPage() {
         call_gas_limit: gasNum,
         paymaster: paymasterBytes,
       }))
-      const signature = Array.from(nacl.sign.detached(msg, kp.secretKey))
+      const signature = Array.from(signBytes(msg, kp))
       const res = await submitUserOperation({
         sender: senderBytes,
         nonce: nonceNum,

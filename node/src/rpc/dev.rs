@@ -7,7 +7,7 @@ pub(super) const FAUCET_COOLDOWN_SECS: u64 = 60;
 
 /// Submits node-signed transactions for the dev-mode routes.
 pub(super) struct DevSigner {
-    pub(super) key: ed25519_dalek::SigningKey,
+    pub(super) key: common::crypto::SigningKey,
     pub(super) address: [u8; 20],
     /// Next nonce to use; transactions may still be pending in the mempool,
     /// so the on-chain nonce alone would reuse them.
@@ -42,7 +42,7 @@ impl DevSigner {
         let mut tx = Transaction {
             sender: self.address,
             nonce,
-            public_key: [0; 32],
+            public_key: Vec::new(),
             // Every tx pays intrinsic gas for its payload.
             gas_limit: common::types::intrinsic_gas(&payload),
             payload,

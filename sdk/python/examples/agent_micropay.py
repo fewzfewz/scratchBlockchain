@@ -25,7 +25,7 @@ def main() -> None:
     try:
         from nebula.wallet import Wallet
     except ImportError:
-        print("Tip: install 'nebula-chain-sdk[signing]' for local Ed25519 wallet generation & tx signing.")
+        print("Tip: install 'nebula-chain-sdk[signing]' for local post-quantum (ML-DSA-65) wallet generation & tx signing.")
         return
 
     agent_wallet = Wallet.generate()

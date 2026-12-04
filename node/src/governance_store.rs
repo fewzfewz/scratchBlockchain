@@ -240,7 +240,8 @@ pub async fn apply_extrinsics(
 
 /// Staking actions carried as signed transaction payloads:
 ///
-/// - `{"action":"register_validator","stake":"<wei>","commission_rate":10}`
+/// - `{"action":"register_validator","stake":"<wei>","commission_rate":10,
+///   "seed_commitment":"<hex>","seed_chain_length":4194304}`
 ///   registers the sender as a validator, with the transaction's public key
 ///   as its consensus key, bonding `stake` from the sender's balance.
 /// - `{"action":"delegate","validator":"0x…","amount":"<wei>"}` bonds
@@ -330,11 +331,25 @@ async fn apply_staking_action(
                 .and_then(|v| v.as_u64())
                 .unwrap_or(10)
                 .min(100);
+            // The seed chain the validator will reveal from when proposing
+            // (`node key-info` prints both values for a key).
+            let length = value
+                .get("seed_chain_length")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let anchor = crate::seed_state::parse_registration(
+                value
+                    .get("seed_commitment")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default(),
+                length,
+            )?;
             let (balance, _) = crate::accounts::load(chain_store, &tx.sender);
             if balance < stake {
                 return Err(format!("Insufficient balance to bond {}", stake));
             }
             register_validator(trie, tx.sender, tx.public_key.to_vec(), stake, commission).await?;
+            crate::seed_state::register(trie, &tx.public_key, anchor, length).await?;
             bond(chain_store, &tx.sender, stake)?;
             info!(
                 "Validator {} registered with stake {}",
@@ -828,7 +843,7 @@ mod tests {
     }
 
     fn staking_tx(seed: u8, payload: serde_json::Value) -> common::types::Transaction {
-        let key = ed25519_dalek::SigningKey::from_bytes(&[seed; 32]);
+        let key = common::crypto::SigningKey::from_seed([seed; 32]);
         let mut tx = common::types::Transaction::simple_transfer([0; 20], [0; 20], 0, 0, 1);
         tx.to = None;
         tx.payload = serde_json::to_vec(&payload).unwrap();
@@ -844,9 +859,22 @@ mod tests {
         trie.lock().await.insert(b"validators", b"[]").unwrap();
 
         let stake = 2_000_000_000_000_000_000u128;
-        let tx = staking_tx(
+        let anchor = hex::encode(common::seed_reveal::RevealChain::for_key(&[11; 32], 8).anchor());
+        // Without a seed commitment the registration is refused.
+        let no_seed = staking_tx(
             11,
             serde_json::json!({"action": "register_validator", "stake": stake.to_string()}),
+        );
+        crate::accounts::store(&chain_store, &no_seed.sender, stake + 10, 0).unwrap();
+        apply_extrinsics(&trie, &chain_store, std::slice::from_ref(&no_seed), 4)
+            .await
+            .unwrap();
+        assert_eq!(load_validators(&trie).await.unwrap().len(), 0);
+
+        let tx = staking_tx(
+            11,
+            serde_json::json!({"action": "register_validator", "stake": stake.to_string(),
+                "seed_commitment": anchor, "seed_chain_length": 8}),
         );
         assert!(is_staking_payload(&tx.payload));
         assert_eq!(staking_bond_amount(&tx.payload), Some(stake));
@@ -864,8 +892,13 @@ mod tests {
             .unwrap();
         let validators = load_validators(&trie).await.unwrap();
         assert_eq!(validators.len(), 1);
-        assert_eq!(validators[0].public_key, hex::encode(tx.public_key));
+        assert_eq!(validators[0].public_key, hex::encode(&tx.public_key));
         assert_eq!(crate::accounts::load(&chain_store, &tx.sender), (10, 1));
+        let seed = crate::seed_state::get(&trie, &tx.public_key)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((seed.commitment, seed.remaining), (anchor, 8));
     }
 
     #[tokio::test]

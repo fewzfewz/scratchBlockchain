@@ -220,6 +220,7 @@ New nodes replay from genesis, and sync trusts whatever chain carries valid cert
 - **Seed:** `select_proposer` now hashes the chain tip, i.e. the proposed block's `parent_hash`, with height and round (domain `NEBULA_PROPOSER_V2`). The schedule is known only one block ahead; before, every future proposer was public forever.
 - **Wiring:** the BFT engine tracks the tip. It advances on decide, and the node sets it at startup and after sync. Miss accounting (`record_turn`) uses the block's own `parent_hash`.
 - **Tests:** the multi-node simulations pass, plus `schedule_depends_on_parent_hash`.
+- **Superseded (STORAGE_FORMAT 6):** the VRF below was replaced by a SHA-256 hash-chain reveal, because ECVRF is elliptic-curve based. See [docs/POST_QUANTUM.md](docs/POST_QUANTUM.md).
 - **VRF seed (done; STORAGE_FORMAT 4):** each header carries the proposer's ECVRF-EDWARDS25519-SHA512-TAI proof (RFC 9381, `common/src/vrf.rs`, on the validators' existing Ed25519 keys) over `seed_alpha(parent seed, slot)`, bound to the chain ID. The schedule of the next height is seeded by its output. A VRF has exactly one valid output per key and input, so the proposer can no longer grind the seed by varying its block. The proof is checked on proposals (`validate_block`) and on every applied block. The implementation matches all three RFC 9381 test vectors (Examples 16-18). Remaining bias is the unavoidable one: a proposer can withhold its block (losing it), letting the next round's proposer set the seed instead.
 
 **Medium status, block encoding (done; tests pass):**

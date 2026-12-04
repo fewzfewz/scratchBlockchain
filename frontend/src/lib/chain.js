@@ -1,4 +1,66 @@
-import nacl from 'tweetnacl'
+import { ml_dsa65 } from '@noble/post-quantum/ml-dsa'
+import { sha256 as nobleSha256 } from '@noble/hashes/sha256'
+
+/**
+ * Keys are ML-DSA-65 (NIST FIPS 204, post-quantum). A private key is stored
+ * as its 32-byte seed (64 hex chars); the 1,952-byte public key and the
+ * signing key are derived from it. A legacy 64-byte Ed25519 secret key is
+ * read through its first 32 bytes (its seed), which gives a new ML-DSA key
+ * and so a new address.
+ */
+export function keyPairFromPriv(privHex) {
+  let seed = fromHex(privHex)
+  if (seed.length === 64) seed = seed.slice(0, 32)
+  if (seed.length !== 32) throw new Error('a private key is 32 bytes (64 hex characters)')
+  const { publicKey, secretKey } = ml_dsa65.keygen(seed)
+  return { seed, publicKey, secretKey }
+}
+
+export function generateKeyPair() {
+  const seed = crypto.getRandomValues(new Uint8Array(32))
+  const { publicKey, secretKey } = ml_dsa65.keygen(seed)
+  return { seed, publicKey, secretKey }
+}
+
+/** The 20-byte address of a public key: last 20 bytes of SHA-256(key), 0x-hex. */
+export function addressOfPublicKey(publicKey) {
+  return '0x' + toHex(nobleSha256(publicKey).slice(-20))
+}
+
+/** Key pair, public key hex and address of a stored private key (seed). */
+export function accountFromPriv(privHex) {
+  const keyPair = keyPairFromPriv(privHex)
+  return { keyPair, pub: toHex(keyPair.publicKey), addr: addressOfPublicKey(keyPair.publicKey) }
+}
+
+const SEED_SECRET_DOMAIN = new TextEncoder().encode('NEBULA_REVEAL_SECRET_V1')
+const SEED_STEP_DOMAIN = new TextEncoder().encode('NEBULA_REVEAL_STEP_V1')
+export const DEFAULT_SEED_CHAIN_LEN = 1 << 22
+
+/**
+ * Anchor of a validator's proposer-seed hash chain, as the node's
+ * `key-info` prints it. Hashes `length` times (a few seconds by default).
+ */
+export function seedCommitment(keySeed, length = DEFAULT_SEED_CHAIN_LEN) {
+  const start = new Uint8Array(SEED_SECRET_DOMAIN.length + 40)
+  start.set(SEED_SECRET_DOMAIN)
+  start.set(keySeed, SEED_SECRET_DOMAIN.length)
+  let x = nobleSha256(start)
+  const buf = new Uint8Array(SEED_STEP_DOMAIN.length + 32)
+  buf.set(SEED_STEP_DOMAIN)
+  for (let i = 0; i < length; i++) {
+    buf.set(x, SEED_STEP_DOMAIN.length)
+    x = nobleSha256(buf)
+  }
+  return toHex(x)
+}
+
+/** ML-DSA-65 signature, empty context, deterministic: identical to the node's signer. */
+export function signBytes(msg, keyPair) {
+  const prefixed = new Uint8Array(2 + msg.length)
+  prefixed.set(msg, 2)
+  return ml_dsa65.internal.sign(keyPair.secretKey, prefixed, new Uint8Array(32))
+}
 
 export const getApiUrl = () =>
   localStorage.getItem('nebula_rpc_url') || import.meta.env.VITE_NEBULA_RPC || 'http://localhost:8545'
@@ -138,8 +200,7 @@ export function loadWalletKeyPair() {
   const priv = localStorage.getItem('nebula_wallet_priv')
   if (!priv) return null
   try {
-    const secret = fromHex(priv)
-    return nacl.sign.keyPair.fromSecretKey(secret)
+    return keyPairFromPriv(priv)
   } catch {
     return null
   }
@@ -176,7 +237,7 @@ const concatBytes = (parts) => {
   return out
 }
 
-const TX_DOMAIN = new TextEncoder().encode('NEBULA_TX_V2')
+const TX_DOMAIN = new TextEncoder().encode('NEBULA_TX_V3')
 
 /**
  * Canonical tx hash — must match Rust `Transaction::hash` (common/src/types.rs):
@@ -190,6 +251,7 @@ export async function txHash(tx) {
       TX_DOMAIN,
       new Uint8Array(tx.sender.slice(0, 20)),
       u64le(tx.nonce),
+      u64le((tx.public_key || []).length),
       new Uint8Array(tx.public_key),
       u64le(payload.length),
       payload,
@@ -203,11 +265,11 @@ export async function txHash(tx) {
   )
 }
 
-/** Attach the signer's public key and an Ed25519 signature over `txHash(tx)`. */
+/** Attach the signer's public key and an ML-DSA-65 signature over `txHash(tx)`. */
 export async function signTx(tx, keyPair) {
   tx.public_key = Array.from(keyPair.publicKey)
   const msg = await txHash(tx)
-  tx.signature = Array.from(nacl.sign.detached(msg, keyPair.secretKey))
+  tx.signature = Array.from(signBytes(msg, keyPair))
   return tx
 }
 

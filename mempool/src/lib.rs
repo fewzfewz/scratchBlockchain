@@ -201,7 +201,7 @@ impl Mempool {
 
     /// Stateless checks: signature, chain ID, gas bounds and fee rules.
     fn validate_transaction(&self, tx: &Transaction) -> Result<()> {
-        if tx.signature.len() != 64 {
+        if tx.signature.len() != common::crypto::SIGNATURE_LEN {
             return Err(anyhow!("Invalid signature length: {}", tx.signature.len()));
         }
         // The signature is valid, binds `public_key` to `sender`, and (when
@@ -569,11 +569,11 @@ impl MevMempool {
 mod tests {
     use super::*;
 
-    use ed25519_dalek::SigningKey;
+    use common::crypto::SigningKey;
 
     /// A correctly signed tx from the account whose key is derived from `seed`.
     fn create_test_tx(nonce: u64, fee: u64, seed: [u8; 20]) -> Transaction {
-        let key = SigningKey::from_bytes(&[seed[0]; 32]);
+        let key = SigningKey::from_seed([seed[0]; 32]);
         let mut tx = Transaction::test_transaction([0; 20], nonce);
         tx.max_priority_fee_per_gas = fee;
         tx.chain_id = Some(1);
@@ -596,7 +596,7 @@ mod tests {
         let mut wrong_chain = Transaction::test_transaction([0; 20], 1);
         wrong_chain.max_priority_fee_per_gas = 1_000_000_000;
         wrong_chain.chain_id = Some(2);
-        wrong_chain.sign_with(&SigningKey::from_bytes(&[1; 32]));
+        wrong_chain.sign_with(&SigningKey::from_seed([1; 32]));
         assert!(mempool.add_transaction(wrong_chain).is_err());
 
         assert_eq!(mempool.size(), 0);
@@ -735,7 +735,7 @@ mod tests {
 
     /// A signed tx with explicit fee cap and tip.
     fn tx_with_fees(nonce: u64, max_fee: u64, tip: u64, seed: u8) -> Transaction {
-        let key = SigningKey::from_bytes(&[seed; 32]);
+        let key = SigningKey::from_seed([seed; 32]);
         let mut tx = Transaction::test_transaction([0; 20], nonce);
         tx.max_fee_per_gas = max_fee;
         tx.max_priority_fee_per_gas = tip;

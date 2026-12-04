@@ -1,9 +1,8 @@
 import { useState, useEffect, useCallback } from 'react'
 import { Link } from 'react-router-dom'
-import nacl from 'tweetnacl'
 import { Wallet, Key, Eye, EyeOff, Copy, RefreshCw, Trash2, Send, Settings, Sliders, Droplets, Plus, History, ArrowRight, Link2, GitBranch } from 'lucide-react'
 import { Page, PageHeader, Card, Field, Button, Notice, LiveBadge, Badge, EmptyState, Modal, inputClass, buttonClass } from '../components/ui.jsx'
-import { getApiUrl, signTx, txHash, toWei } from '../lib/chain.js'
+import { getApiUrl, signTx, txHash, toWei, keyPairFromPriv, accountFromPriv, generateKeyPair as newKeyPair } from '../lib/chain.js'
 import { connectMetaMask, addAndSwitchNebulaChain } from '../lib/ethereum.js'
 
 const toHex = (buf) => Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, '0')).join('')
@@ -175,12 +174,14 @@ export default function WalletPage() {
     const saved = JSON.parse(localStorage.getItem('nebula_accounts') || '[]')
     if (!saved[idx]) return
     const acc = saved[idx]
-    const kp = { publicKey: fromHex(acc.pub), secretKey: fromHex(acc.priv) }
-    setKeyPair(kp); setPubKey(acc.pub); setAddress(normAddr(acc.addr)); setPrivKey(acc.priv)
+    // Public key and address are derived from the key (a legacy Ed25519
+    // account gets its new ML-DSA address here).
+    const { keyPair: kp, pub, addr } = accountFromPriv(acc.priv)
+    setKeyPair(kp); setPubKey(pub); setAddress(addr); setPrivKey(acc.priv)
     setActiveAccountIdx(idx)
-    localStorage.setItem('nebula_wallet_pub', acc.pub)
+    localStorage.setItem('nebula_wallet_pub', pub)
     localStorage.setItem('nebula_wallet_priv', acc.priv)
-    localStorage.setItem('nebula_wallet_addr', acc.addr)
+    localStorage.setItem('nebula_wallet_addr', addr)
     localStorage.setItem('nebula_active_account', String(idx))
     showMsg(`Switched to ${acc.name || 'Account ' + (idx + 1)}`, 'success')
   }
@@ -208,9 +209,9 @@ export default function WalletPage() {
 
   const generateKeyPair = async (name) => {
     try {
-      const kp = nacl.sign.keyPair()
+      const kp = newKeyPair()
       const pub = toHex(kp.publicKey)
-      const priv = toHex(kp.secretKey)
+      const priv = toHex(kp.seed)
       const addrBytes = await addrFromPub(kp.publicKey)
       const addr = '0x' + toHex(addrBytes)
       setKeyPair(kp); setPubKey(pub); setAddress(addr); setPrivKey(priv)
@@ -228,8 +229,10 @@ export default function WalletPage() {
       const active = parseInt(localStorage.getItem('nebula_active_account') || '0')
       const acc = saved[active] || saved[0]
       try {
-        const kp = { publicKey: fromHex(acc.pub), secretKey: fromHex(acc.priv) }
-        setKeyPair(kp); setPubKey(acc.pub); setAddress(normAddr(acc.addr)); setPrivKey(acc.priv)
+        const { keyPair: kp, pub, addr } = accountFromPriv(acc.priv)
+        setKeyPair(kp); setPubKey(pub); setAddress(addr); setPrivKey(acc.priv)
+        localStorage.setItem('nebula_wallet_pub', pub)
+        localStorage.setItem('nebula_wallet_addr', addr)
         setActiveAccountIdx(saved.indexOf(acc))
         return
       } catch {}
@@ -240,10 +243,12 @@ export default function WalletPage() {
     let addr = localStorage.getItem('nebula_wallet_addr')
     if (!priv || !pub) return
     try {
-      const kp = { publicKey: fromHex(pub), secretKey: fromHex(priv) }
-      if (!addr) { const addrBytes = await addrFromPub(kp.publicKey); addr = '0x' + toHex(addrBytes); localStorage.setItem('nebula_wallet_addr', addr) }
-      setKeyPair(kp); setPubKey(pub); setAddress(addr); setPrivKey(priv)
-      saveAccount('Account 1', pub, priv, addr)
+      const derived = accountFromPriv(priv)
+      addr = derived.addr
+      localStorage.setItem('nebula_wallet_addr', addr)
+      localStorage.setItem('nebula_wallet_pub', derived.pub)
+      setKeyPair(derived.keyPair); setPubKey(derived.pub); setAddress(addr); setPrivKey(priv)
+      saveAccount('Account 1', derived.pub, priv, addr)
     } catch { localStorage.removeItem('nebula_wallet_priv'); localStorage.removeItem('nebula_wallet_pub') }
   }
 
@@ -412,7 +417,7 @@ export default function WalletPage() {
         icon={Wallet}
         eyebrow="Wallet"
         title={keyPair ? activeName || 'Your wallet' : 'Wallet'}
-        description={keyPair ? undefined : 'Ed25519 keys generated and kept in this browser. Development use only.'}
+        description={keyPair ? undefined : 'Post-quantum ML-DSA-65 keys generated and kept in this browser. Development use only.'}
         actions={
           <>
             <LiveBadge online={online} label="Node connected" />
@@ -448,7 +453,7 @@ export default function WalletPage() {
             <div className="text-center py-6">
               <div className="mx-auto w-12 h-12 rounded-2xl bg-gradient-to-br from-blue-600 to-cyan-600 text-white flex items-center justify-center"><Wallet className="w-6 h-6" /></div>
               <h2 className="mt-4 text-xl font-semibold text-slate-900 dark:text-white">Create Nebula wallet</h2>
-              <p className="mt-2 text-sm text-slate-500 max-w-sm mx-auto">Generates an Ed25519 key pair in your browser for native transfers, staking, and governance.</p>
+              <p className="mt-2 text-sm text-slate-500 max-w-sm mx-auto">Generates a post-quantum ML-DSA-65 key pair in your browser for native transfers, staking, and governance.</p>
               <Button icon={Plus} className="mt-6" onClick={() => { setNewAccountName(''); setShowNewAccount(true) }}>Generate a new wallet</Button>
             </div>
             <Notice type="ok" className="mt-2">{status}</Notice>
@@ -602,7 +607,7 @@ export default function WalletPage() {
                   <Link to="/faucet" className={buttonClass('secondary', 'sm')}><Droplets className="w-3.5 h-3.5" /> Free NBL</Link>
                   <Link to="/bridge" className={buttonClass('secondary', 'sm')}><GitBranch className="w-3.5 h-3.5" /> Bridge ETH→NBL</Link>
                 </div>
-                <p className="text-[11px] text-slate-500">Note: Native staking &amp; consensus transactions use Ed25519 keys (above). MetaMask works for receiving NBL, bridging ETH → NBL, and EVM contracts.</p>
+                <p className="text-[11px] text-slate-500">Note: Native staking &amp; consensus transactions use ML-DSA-65 keys (above). MetaMask works for receiving NBL, bridging ETH → NBL, and EVM contracts.</p>
                 <Notice type={mmStatus.type}>{mmStatus.text}</Notice>
               </div>
             </Card>

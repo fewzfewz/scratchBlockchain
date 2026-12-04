@@ -35,7 +35,10 @@ use std::path::{Path, PathBuf};
 ///    changed.
 /// 5. Bonded-ratio inflation (`economics/state` in the trie, validator
 ///    `reward_index`): the state transition changed.
-pub const STORAGE_FORMAT: u32 = 5;
+/// 6. Post-quantum: ML-DSA-65 keys and signatures everywhere (new addresses),
+///    hash-chain seed reveals instead of the VRF (`NEBULA_HEADER_V4`,
+///    `NEBULA_TX_V3`), binary byte fields on the wire.
+pub const STORAGE_FORMAT: u32 = 6;
 
 pub const DB_DIR: &str = "chaindb";
 pub const MANIFEST: &str = "chain_manifest.json";

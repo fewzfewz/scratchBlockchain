@@ -1,4 +1,5 @@
 pub mod accounts;
+pub mod bft_persist;
 pub mod block_producer;
 pub mod bridge_mint;
 pub mod checkpoints;
@@ -14,6 +15,7 @@ pub mod metrics;
 pub mod rpc;
 pub mod runtime_upgrade;
 pub mod runtime_upgrade_store;
+pub mod seed_state;
 pub mod staking;
 pub mod state_root;
 pub mod state_sync;

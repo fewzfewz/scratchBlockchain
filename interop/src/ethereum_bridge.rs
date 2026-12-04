@@ -1,5 +1,4 @@
 use common::types::{Address, PublicKey};
-use ed25519_dalek::{Signature as Ed25519Signature, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -33,7 +32,7 @@ pub struct EthereumBridge {
     locked_tokens: HashMap<Address, HashMap<Address, u128>>, // token -> user -> amount
     /// Processed message IDs to prevent replay
     processed_messages: HashMap<u64, bool>,
-    /// Authorized relayers (Ed25519 public keys)
+    /// Authorized relayers (ML-DSA-65 public keys)
     relayers: Vec<PublicKey>,
     /// Required signatures for message validation
     required_signatures: usize,
@@ -165,23 +164,12 @@ impl EthereumBridge {
         // Count valid signatures from authorized relayers
         let mut valid_count = 0;
         for sig_bytes in &message.signatures {
-            if sig_bytes.len() != 64 {
-                continue;
-            }
-            let sig = match Ed25519Signature::from_slice(sig_bytes) {
-                Ok(s) => s,
-                Err(_) => continue,
-            };
-            // Try each authorized relayer's key
-            for relayer in &self.relayers {
-                let vk = match VerifyingKey::from_bytes(relayer) {
-                    Ok(k) => k,
-                    Err(_) => continue,
-                };
-                if vk.verify(&payload, &sig).is_ok() {
-                    valid_count += 1;
-                    break;
-                }
+            if self
+                .relayers
+                .iter()
+                .any(|r| common::crypto::verify_signature(r, &payload, sig_bytes).is_ok())
+            {
+                valid_count += 1;
             }
         }
 
@@ -228,7 +216,7 @@ mod tests {
 
     #[test]
     fn test_lock_tokens() {
-        let relayers = vec![[1u8; 32], [2u8; 32], [3u8; 32]];
+        let relayers = vec![vec![1u8; 32], vec![2u8; 32], vec![3u8; 32]];
         let mut bridge = EthereumBridge::new(1, 2, relayers, 2);
 
         let user = [10u8; 20];
@@ -247,15 +235,13 @@ mod tests {
 
     #[test]
     fn test_unlock_tokens() {
-        use ed25519_dalek::{Signer, SigningKey as EdSigningKey};
+        use common::crypto::SigningKey;
 
-        let signer1 = EdSigningKey::generate(&mut rand::thread_rng());
-        let signer2 = EdSigningKey::generate(&mut rand::thread_rng());
-        let vk1 = signer1.verifying_key().to_bytes();
-        let vk2 = signer2.verifying_key().to_bytes();
-        let vk3 = EdSigningKey::generate(&mut rand::thread_rng())
-            .verifying_key()
-            .to_bytes();
+        let signer1 = SigningKey::generate();
+        let signer2 = SigningKey::generate();
+        let vk1 = signer1.public_key();
+        let vk2 = signer2.public_key();
+        let vk3 = SigningKey::generate().public_key();
 
         let relayers = vec![vk1, vk2, vk3];
         let mut bridge = EthereumBridge::new(1, 2, relayers, 2);
@@ -283,8 +269,8 @@ mod tests {
         payload.extend_from_slice(&message.amount.to_le_bytes());
         payload.extend_from_slice(&message.nonce.to_le_bytes());
 
-        let sig1 = signer1.sign(&payload).to_bytes().to_vec();
-        let sig2 = signer2.sign(&payload).to_bytes().to_vec();
+        let sig1 = signer1.sign(&payload);
+        let sig2 = signer2.sign(&payload);
         message.signatures = vec![sig1, sig2];
 
         let result = bridge.unlock_tokens(message.clone());
@@ -298,11 +284,11 @@ mod tests {
 
     #[test]
     fn test_relayer_management() {
-        let relayers = vec![[1u8; 32]];
+        let relayers = vec![vec![1u8; 32]];
         let mut bridge = EthereumBridge::new(1, 2, relayers, 1);
 
-        let new_relayer = [2u8; 32];
-        bridge.add_relayer(new_relayer).unwrap();
+        let new_relayer = vec![2u8; 32];
+        bridge.add_relayer(new_relayer.clone()).unwrap();
         assert_eq!(bridge.relayers.len(), 2);
 
         bridge.remove_relayer(&new_relayer).unwrap();

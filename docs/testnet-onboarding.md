@@ -11,7 +11,7 @@ Welcome to the Modular Blockchain public testnet! This guide will help you conne
 | Chain ID | `modular-testnet-1` |
 | Block Time | ~3 seconds |
 | Consensus | BFT (libp2p + gossipsub) |
-| Cryptography | Ed25519 |
+| Cryptography | ML-DSA-65 signatures, ML-KEM-768 peer encryption ([POST_QUANTUM.md](POST_QUANTUM.md)) |
 | Gas Model | EIP-1559 |
 | RPC Endpoint | `https://rpc.testnet.modular-blockchain.io` |
 | Faucet | `https://faucet.testnet.modular-blockchain.io` |

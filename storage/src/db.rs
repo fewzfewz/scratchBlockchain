@@ -1096,7 +1096,7 @@ mod tests {
         let txs = (0..20u64)
             .map(|i| {
                 let mut tx = Transaction::simple_transfer([1; 20], [2; 20], 1_000 + i, i, 1);
-                tx.signature = vec![7; 64];
+                tx.signature = vec![7; common::crypto::SIGNATURE_LEN];
                 tx
             })
             .collect();

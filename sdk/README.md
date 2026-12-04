@@ -13,7 +13,7 @@ TypeScript/JavaScript SDK (`nebula-chain-sdk` on npm) and Python SDK (`nebula-ch
 
 ## Capabilities (v0.3.4)
 
-- **Wallet** — Ed25519, BIP39, signing matched to Rust node
+- **Wallet** — ML-DSA-65 (post-quantum), BIP39, signing matched to Rust node
 - **ModularClient** — 40+ methods; all 32 HTTP RPC routes covered
 - **Providers** — `HttpProvider`, `WebSocketProvider`
 - **Events** — `connected`, `transactionConfirmed`, `transactionPending`

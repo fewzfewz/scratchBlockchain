@@ -1,9 +1,9 @@
 import { useState, useEffect, useCallback } from 'react'
 import { Link } from 'react-router-dom'
-import nacl from 'tweetnacl'
 import { Rocket, Wallet, Copy, RefreshCw, FileCode, Coins, Image, Code2, ArrowRight, BookOpen, ChevronDown } from 'lucide-react'
 import { Page, PageHeader, Card, Field, Button, Notice, KeyValue, inputClass, textareaClass, buttonClass } from '../components/ui.jsx'
 import {
+  keyPairFromPriv,
   saveContract,
   buildSignedDeployTx,
   submitDeployTx,
@@ -48,8 +48,7 @@ export default function ContractDeployPage() {
     const addr = localStorage.getItem('nebula_wallet_addr')
     if (priv && addr) {
       try {
-        const secret = fromHex(priv)
-        const kp = nacl.sign.keyPair.fromSecretKey(secret)
+        const kp = keyPairFromPriv(priv)
         setKeyPair(kp)
         setAddress(addr)
       } catch {

@@ -24,11 +24,12 @@ Contract deploy uses a Nebula `Transaction` with:
 | `to` | **Omitted** — signals contract creation |
 | `nonce` | Current account nonce from `GET /balance/{address}` |
 | `value` | `0` |
-| `payload` | `[32-byte Ed25519 public key] + [contract init bytecode]` |
-| `signature` | Ed25519 signature over the transaction hash |
+| `public_key` | Your 1,952-byte ML-DSA-65 public key |
+| `payload` | Contract init bytecode |
+| `signature` | ML-DSA-65 signature (3,309 bytes) over the transaction hash |
 | `gas_limit` | From UI (default 500,000; use **Estimate** to refine) |
 
-The public key prefix is required so the node can verify your Ed25519 signature before EVM execution.
+The node checks that `sender` is the address of `public_key` and verifies the signature before EVM execution.
 
 ### Hash & signing
 
@@ -36,13 +37,16 @@ The transaction hash matches the Rust node (`Transaction::hash()`):
 
 ```
 SHA256(
-  sender(20) + nonce(8 LE) + payload + gas_limit(8 LE)
-  + max_fee(8 LE) + max_priority_fee(8 LE) + chain_id(8 LE)
-  + value(8 LE)
+  "NEBULA_TX_V3" + sender(20) + nonce(8 LE)
+  + len(public_key)(8 LE) + public_key + len(payload)(8 LE) + payload
+  + gas_limit(8 LE) + max_fee(8 LE) + max_priority_fee(8 LE)
+  + chain_id: 0x01 + 8 LE, or 0x00
+  + to: 0x01 + 20 bytes, or 0x00 (contract creation)
+  + value(16 LE)
 )
 ```
 
-Note: **`to` is not included** in the hash when absent (contract creation).
+See [POST_QUANTUM.md](POST_QUANTUM.md) for details.
 
 ## UI flow
 

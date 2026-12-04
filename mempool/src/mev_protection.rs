@@ -278,26 +278,9 @@ impl MevProtection {
 
     /// Verify transaction signature (internal helper)
     fn verify_transaction_signature(&self, tx: &Transaction) -> bool {
-        use ed25519_dalek::Signature;
-
-        if tx.signature.is_empty() || tx.signature.len() != 64 {
-            return false;
-        }
-
-        // Reconstruct the message that was signed (transaction hash)
-        let _message = tx.hash();
-
-        // Parse signature
-        let _signature = match Signature::from_slice(&tx.signature) {
-            Ok(sig) => sig,
-            Err(_) => return false,
-        };
-
-        // Parse public key from sender (simplified - in production you'd have the key)
-        // For now, we assume the sender field is correct
-        // A production system would include the public key in the transaction
-
-        true
+        // The full signature check (key, sender binding, chain ID) happens on
+        // admission to the mempool and again in the block.
+        tx.signature.len() == common::crypto::SIGNATURE_LEN
     }
 
     /// Get transactions ready for inclusion (sorted by commit time for fairness)
@@ -422,7 +405,7 @@ mod tests {
 
     fn create_test_transaction(nonce: u64, sender: [u8; 20]) -> Transaction {
         let mut tx = Transaction::test_transaction(sender, nonce);
-        tx.signature = vec![nonce as u8; 64];
+        tx.signature = vec![nonce as u8; common::crypto::SIGNATURE_LEN];
         tx.max_priority_fee_per_gas = 1_000_000_000;
         tx
     }

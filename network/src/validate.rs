@@ -78,7 +78,7 @@ mod tests {
     use common::types::Header;
 
     fn signed_tx() -> Transaction {
-        let key = ed25519_dalek::SigningKey::from_bytes(&[5u8; 32]);
+        let key = common::crypto::SigningKey::from_seed([5u8; 32]);
         let mut tx = Transaction::simple_transfer([0; 20], [1; 20], 7, 0, 1);
         tx.sign_with(&key);
         tx

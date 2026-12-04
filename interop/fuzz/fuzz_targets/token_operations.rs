@@ -12,7 +12,7 @@ proptest! {
         amount in any::<u128>(),
         eth_recipient in any::<[u8; 20]>()
     ) {
-        let relayers = vec![[1u8; 32], [2u8; 32], [3u8; 32]];
+        let relayers = vec![vec![1u8; 32], vec![2u8; 32], vec![3u8; 32]];
         let mut bridge = EthereumBridge::new(1, 2, relayers, 2);
 
         let result = bridge.lock_tokens(user, token, amount, eth_recipient);

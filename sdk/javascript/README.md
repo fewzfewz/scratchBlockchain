@@ -1,9 +1,9 @@
 # Nebula JavaScript/TypeScript SDK (`nebula-chain-sdk`)
 
-Official TypeScript/JavaScript SDK for Nebula — Ed25519 signing, EIP-1559 gas, full RPC coverage, HTTP/WebSocket providers.
+Official TypeScript/JavaScript SDK for Nebula — ML-DSA-65 (post-quantum) signing, EIP-1559 gas, full RPC coverage, HTTP/WebSocket providers.
 
 ## Features
-- **Wallet** — Ed25519 keys, BIP39 mnemonics, transaction signing (matches Rust `Transaction::hash()`)
+- **Wallet** — ML-DSA-65 keys (32-byte seed), BIP39 mnemonics, transaction signing (matches Rust `Transaction::hash()`)
 - **ModularClient** — 40+ methods covering all node RPC routes
 - **Providers** — HTTP (REST) and WebSocket (`/ws` newHead)
 - **Governance, staking, WASM, MEV, AA** — first-class API methods

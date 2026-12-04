@@ -21,7 +21,7 @@ export interface TransactionRequest {
 export interface Transaction {
   sender: Address;
   nonce: number;
-  /** Ed25519 public key of the signer; `sender` is derived from it. */
+  /** ML-DSA-65 public key of the signer; `sender` is derived from it. */
   publicKey: HexString;
   payload: HexString;
   signature: HexString;

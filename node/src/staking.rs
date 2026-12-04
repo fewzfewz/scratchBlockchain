@@ -273,11 +273,7 @@ async fn queue_unbonding(
 /// or by the key that signed the tx (genesis validators carry placeholder
 /// addresses that are not derived from their keys, so they could otherwise
 /// never unbond or unjail).
-fn own_index(
-    validators: &[ValidatorEntry],
-    sender: &Address,
-    public_key: &[u8; 32],
-) -> Option<usize> {
+fn own_index(validators: &[ValidatorEntry], sender: &Address, public_key: &[u8]) -> Option<usize> {
     let me = hex_addr(sender);
     let pk = hex::encode(public_key);
     validators
@@ -291,7 +287,7 @@ fn own_index(
 pub async fn unbond(
     trie: &Arc<Mutex<PatriciaTrie>>,
     sender: &Address,
-    public_key: &[u8; 32],
+    public_key: &[u8],
     amount: u128,
     slot: u64,
 ) -> Result<(), String> {
@@ -402,7 +398,7 @@ pub async fn undelegate(
 pub async fn unjail(
     trie: &Arc<Mutex<PatriciaTrie>>,
     sender: &Address,
-    public_key: &[u8; 32],
+    public_key: &[u8],
     slot: u64,
 ) -> Result<(), String> {
     let mut validators = load_validators(trie).await?;
@@ -582,7 +578,7 @@ pub async fn record_turn(
 mod tests {
     use super::*;
     use common::consensus_types::{Step, Vote};
-    use ed25519_dalek::{Signer, SigningKey};
+    use common::crypto::SigningKey;
 
     const NBL: u128 = 1_000_000_000_000_000_000;
 
@@ -594,15 +590,15 @@ mod tests {
     }
 
     fn key(i: u8) -> SigningKey {
-        SigningKey::from_bytes(&[i; 32])
+        SigningKey::from_seed([i; 32])
     }
 
-    fn pubkey(i: u8) -> [u8; 32] {
-        key(i).verifying_key().to_bytes()
+    fn pubkey(i: u8) -> Vec<u8> {
+        key(i).public_key()
     }
 
     fn address(i: u8) -> Address {
-        common::crypto::derive_address_from_public_key(&key(i).verifying_key().to_bytes())
+        common::crypto::derive_address_from_public_key(&key(i).public_key())
     }
 
     async fn seed(trie: &Arc<Mutex<PatriciaTrie>>, stakes: &[(u8, u128)]) {
@@ -611,7 +607,7 @@ mod tests {
             .map(|(i, stake)| {
                 serde_json::json!({
                     "address": hex_addr(&address(*i)),
-                    "public_key": hex::encode(key(*i).verifying_key().to_bytes()),
+                    "public_key": hex::encode(key(*i).public_key()),
                     "stake": stake.to_string(),
                     "is_active": true,
                     "total_delegated": "0",
@@ -631,9 +627,9 @@ mod tests {
             step: Step::Precommit,
             block_hash: Some([hash; 32]),
             signature: vec![],
-            voter: k.verifying_key().to_bytes().to_vec(),
+            voter: k.public_key(),
         };
-        v.signature = k.sign(&v.signing_bytes()).to_bytes().to_vec();
+        v.signature = k.sign(&v.signing_bytes());
         v
     }
 
@@ -695,8 +691,8 @@ mod tests {
         let (trie, _) = setup();
         seed(&trie, &[(1, 10 * NBL), (2, 10 * NBL)]).await;
         let set = registry_set(&load_validators(&trie).await.unwrap());
-        let victim = key(2).verifying_key().to_bytes();
-        let other = key(1).verifying_key().to_bytes();
+        let victim = key(2).public_key();
+        let other = key(1).public_key();
         let mut misses = 0;
         for slot in 1..MIN_DOWNTIME_BLOCKS {
             let expected = common::consensus_types::select_proposer(
@@ -754,8 +750,8 @@ mod tests {
         let (trie, _) = setup();
         seed(&trie, &[(1, 10 * NBL), (2, 10 * NBL), (3, 10 * NBL)]).await;
         let set = registry_set(&load_validators(&trie).await.unwrap());
-        let victim = hex::encode(key(3).verifying_key().to_bytes());
-        let other = key(1).verifying_key().to_bytes();
+        let victim = hex::encode(key(3).public_key());
+        let other = key(1).public_key();
         // Every turn scheduled for validator 3 is taken by validator 1.
         let mut slot = 0;
         let mut misses = 0;

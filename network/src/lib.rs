@@ -31,6 +31,7 @@ mod behaviour;
 pub mod ip_limits;
 pub mod node_key;
 pub mod peer_store;
+pub mod pq_secure;
 pub mod protocol;
 pub mod rate_limiter;
 
@@ -301,6 +302,22 @@ pub type NetworkServiceInit = (
     mpsc::Receiver<NetworkEvent>,
 );
 
+/// Events buffered between the network task and the node.
+const EVENT_CHANNEL_CAPACITY: usize = 4096;
+/// Channel slots only consensus messages, blocks and sync traffic may use.
+const EVENT_SLOTS_RESERVED: usize = 1024;
+
+/// Gossip messages are identified by their content, so republishing one
+/// that peers already have (a vote repeated after a timeout) reports
+/// `Duplicate`; that is expected, not a failure.
+fn log_publish_error(what: &str, e: gossipsub::PublishError) {
+    if matches!(e, gossipsub::PublishError::Duplicate) {
+        debug!("Not republishing {}: peers already have it", what);
+    } else {
+        warn!("Failed to broadcast {}: {}", what, e);
+    }
+}
+
 impl NetworkService {
     /// Create a new network service
     ///
@@ -345,7 +362,6 @@ impl NetworkService {
         // ====================================================================
         let gossipsub_config = gossipsub::ConfigBuilder::default()
             .heartbeat_interval(Duration::from_secs(1)) // Check peers every second
-            .validation_mode(ValidationMode::Strict) // Validate all messages
             // Hold every message until the application has checked it: only
             // accepted messages are forwarded, so a forged vote or tx is not
             // relayed across the network before anyone looks at it.
@@ -353,13 +369,24 @@ impl NetworkService {
             // A proposal carries a whole block (up to MAX_BLOCK_BYTES) plus
             // its signature; leave room for the envelope.
             .max_transmit_size(2 * common::types::MAX_BLOCK_BYTES)
+            // Messages are not signed by the libp2p (Ed25519) identity:
+            // everything gossiped carries its own ML-DSA signature (votes,
+            // proposals, blocks, transactions), checked by the validator
+            // above. Messages are identified by their content, so the same
+            // vote or block republished is recognised as a duplicate.
+            .validation_mode(ValidationMode::Anonymous)
+            .message_id_fn(|m: &gossipsub::Message| {
+                use sha2::Digest;
+                let mut h = sha2::Sha256::new();
+                h.update(m.topic.as_str().as_bytes());
+                h.update(&m.data);
+                gossipsub::MessageId::from(h.finalize().to_vec())
+            })
             .build()
             .map_err(|e| format!("Failed to build gossipsub config: {}", e))?;
 
-        let mut gossipsub = gossipsub::Behaviour::new(
-            MessageAuthenticity::Signed(local_key.clone()),
-            gossipsub_config,
-        )?;
+        let mut gossipsub =
+            gossipsub::Behaviour::new(MessageAuthenticity::Anonymous, gossipsub_config)?;
 
         // Subscribe to all required topics
         let tx_topic = IdentTopic::new(TRANSACTION_TOPIC);
@@ -434,7 +461,7 @@ impl NetworkService {
 
         // Create communication channels
         let (command_sender, command_receiver) = mpsc::channel(64);
-        let (event_sender, event_receiver) = mpsc::channel(1024);
+        let (event_sender, event_receiver) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
 
         // Initialize rate limiter
         let rate_limiter = Arc::new(TokioMutex::new(
@@ -493,7 +520,19 @@ impl NetworkService {
     /// are therefore dropped (with a warning) when the node cannot keep up.
     /// Consensus messages are retried each round and blocks are re-gossiped,
     /// so losing a burst is preferable to wedging the node forever.
+    ///
+    /// Transactions are only forwarded while more than
+    /// `EVENT_SLOTS_RESERVED` slots are free. A flood of transactions then
+    /// cannot crowd out votes, proposals and blocks; the transactions
+    /// dropped here are still in peers' mempools and are gossiped again or
+    /// resubmitted.
     fn emit(&self, event: NetworkEvent) {
+        if matches!(event, NetworkEvent::TransactionReceived(_))
+            && self.event_sender.capacity() <= EVENT_SLOTS_RESERVED
+        {
+            debug!("Dropping a gossiped transaction: node is busy");
+            return;
+        }
         if let Err(e) = self.event_sender.try_send(event) {
             warn!(
                 "Dropping network event ({}): node is not draining fast enough",
@@ -1094,7 +1133,7 @@ impl NetworkService {
             Ok(data) => {
                 self.bytes_tx += data.len() as u64;
                 if let Err(e) = self.swarm.behaviour_mut().gossipsub.publish(topic, data) {
-                    warn!("Failed to broadcast transaction: {}", e);
+                    log_publish_error("transaction", e);
                 } else {
                     debug!("📡 Broadcasted transaction to network");
                 }
@@ -1114,7 +1153,7 @@ impl NetworkService {
             Ok(data) => {
                 self.bytes_tx += data.len() as u64;
                 if let Err(e) = self.swarm.behaviour_mut().gossipsub.publish(topic, data) {
-                    warn!("Failed to broadcast block: {}", e);
+                    log_publish_error("block", e);
                 } else {
                     info!("📡 Broadcasted block to network");
                 }
@@ -1133,7 +1172,7 @@ impl NetworkService {
             Ok(data) => {
                 self.bytes_tx += data.len() as u64;
                 if let Err(e) = self.swarm.behaviour_mut().gossipsub.publish(topic, data) {
-                    warn!("Failed to broadcast consensus message: {}", e);
+                    log_publish_error("consensus message", e);
                 } else {
                     debug!("📡 Broadcasted consensus message to network");
                 }

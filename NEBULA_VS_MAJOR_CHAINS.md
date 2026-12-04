@@ -11,7 +11,7 @@ It replaces the older `BLOCKCHAIN_COMPARISON.md`, which overstates parts of the 
 Nebula is a **monolithic proof-of-stake Layer 1** built from scratch in Rust: a Tendermint-style BFT engine, EVM execution through revm, RocksDB storage, libp2p networking, and a lock-and-mint bridge to Ethereum.
 
 - **Architecture:** closest to the **Cosmos Hub / CometBFT**, with Ethereum-compatible smart contracts, much like Evmos, Sei or BNB Chain.
-- **Strength:** it is engineered seriously for its size. Deterministic finality, RFC 9381 VRF proposer selection, state sync, a timelocked bridge, peer scoring and per-validator rate limits are all implemented and tested.
+- **Strength:** it is engineered seriously for its size. Post-quantum signatures (ML-DSA-65) and P2P encryption (ML-KEM-768), deterministic finality, hash-chain proposer randomness, state sync, a timelocked bridge, peer scoring and per-validator rate limits are all implemented and tested.
 - **Gap:** the gap is not features but **proof under real conditions**. Nebula has 4 validators on one hosting provider, no external audit, throughput measured only on one machine, no long-running public testnet, and no users, liquidity or ecosystem. The major chains have years of adversarial mainnet operation.
 
 **Status: pre-mainnet devnet.** Not ready for real value until the items in section 9 are done.
@@ -42,13 +42,13 @@ Nebula is a **monolithic proof-of-stake Layer 1** built from scratch in Rust: a 
 |---|---|---|---|---|
 | Algorithm | Tendermint Algorithm 1 (lock, POL, `valid_round`) | Gasper | Tower BFT on PoH (moving to Alpenglow) | CometBFT |
 | Fault tolerance | < 1/3 Byzantine stake | < 1/3 for finality | < 1/3 | < 1/3 |
-| Proposer choice | Stake-weighted, seeded by a **VRF** (RFC 9381) over the parent seed; known one block ahead | RANDAO, known about one epoch ahead | Leader schedule known about an epoch ahead | Weighted round robin, fully predictable |
+| Proposer choice | Stake-weighted, seeded by a **hash-chain reveal** (committed at registration, SHA-256 only) over the parent seed; known one block ahead | RANDAO, known about one epoch ahead | Leader schedule known about an epoch ahead | Weighted round robin, fully predictable |
 | Safety-state persistence | Signing watermark fsynced before each broadcast; refuses to start on a corrupt file | Client slashing-protection DB | Tower file | `priv_validator_state.json` |
 | Slashing | Double sign (votes and proposals), downtime jailing | Double vote, surround vote | Not enforced automatically | Double sign, downtime |
 | Unbonding | 201,600 blocks (~7 days at 3 s) | Exit queue + ~27 h withdrawal delay | ~1 epoch (~2 days) | 21 days |
 | Formal verification | Quint model of the engine's rules (`consensus/spec`): a scripted lock attack passes (and fails with locks removed); exhaustive checking still open | Extensive specs and research | Partial | CometBFT specs in Quint/TLA+ |
 
-**Where Nebula is ahead:** the proposer schedule uses a VRF and is only known one block ahead, which makes it harder to target than CometBFT's fully predictable round robin.
+**Where Nebula is ahead:** the proposer schedule uses an ungrindable hash-chain reveal and is only known one block ahead, which makes it harder to target than CometBFT's fully predictable round robin.
 
 **Where it is behind:** the BFT engine is new code with no external review. CometBFT has years of production use and formal specs. Nebula's engine passes multi-node simulations but has not been model-checked.
 
@@ -74,12 +74,12 @@ Nebula's EVM support makes Ethereum tools and contracts usable as they are. But 
 
 | | **Nebula** | **Bitcoin** | **Ethereum L1** | **Solana** | **Cosmos Hub** |
 |---|---|---|---|---|---|
-| Measured TPS | **~380 transfers/s** sustained (4 validators on one machine, `tools/loadgen`); not yet measured across a real network | ~5–7 | ~15–30 | ~1,000–4,000 user tx/s in practice | Tens (low demand) |
-| Theoretical ceiling | 1,428 transfers per block (30M gas ÷ 21,000) at a ~3.65 s real interval; ~700 tx/s if blocks are not paced | — | ~200–300 transfers/s | Tens of thousands (claimed) | Config dependent |
+| Measured TPS | **~150–175 transfers/s** sustained with ML-DSA-65 transactions (~5.4 KB each; 4 validators on one loaded laptop, `tools/loadgen`); ~380/s before the post-quantum change; not yet measured across a real network | ~5–7 | ~15–30 | ~1,000–4,000 user tx/s in practice | Tens (low demand) |
+| Theoretical ceiling | ~753 transfers per 4 MiB block (bytes now bind before gas) at a ~4.2 s real interval | — | ~200–300 transfers/s | Tens of thousands (claimed) | Config dependent |
 | Time to finality | ~3–8 s (one block plus vote rounds) | ~60 min | ~13 min | ~1–13 s | ~6 s |
 | State growth control | Old blocks pruned (keeps 10,000); flat state; orphaned trie nodes garbage-collected | Pruning optional | History expiry in progress | Ledger offloaded to archivers | Pruning config |
 
-On a local 4-validator cluster: 200 tx/s offered → all included, p50 latency 2.7 s; 400 → 377 tx/s; 600 → saturated at 380 tx/s, with the mempool refusing the excess rather than the chain stalling. Every block committed in round 0. Results in `tools/loadgen/README.md`. Expect lower numbers across real network distances.
+On a local 4-validator cluster with post-quantum transactions: 200 tx/s offered → all included at 177 tx/s, p50 latency 5.8 s; 400 → saturated at 150–160 tx/s, with the mempool refusing the excess rather than the chain stalling. Post-quantum signatures cost about half the throughput, because each transfer is 27 times larger. (Before the change: 400 → 377 tx/s, saturating at 380.) Results in `tools/loadgen/README.md`. Expect lower numbers across real network distances.
 
 ---
 
@@ -87,8 +87,8 @@ On a local 4-validator cluster: 200 tx/s offered → all included, p50 latency 2
 
 | Area | **Nebula** | Typical mature chain |
 |---|---|---|
-| Replay protection | Numeric chain ID bound into transaction, vote, proposal, header and VRF domains | Same (EIP-155, chain IDs) |
-| Signature checks | `verify_strict` Ed25519 (rejects small-order keys) | Same or equivalent |
+| Replay protection | Numeric chain ID bound into transaction, vote, proposal, header and seed domains | Same (EIP-155, chain IDs) |
+| Signature scheme | **ML-DSA-65** (NIST FIPS 204, post-quantum) for transactions, votes, proposals, headers and bridge mints; P2P keys agreed with **ML-KEM-768** (FIPS 203). Only libp2p peer IDs and the Ethereum bridge contract stay classical ([docs/POST_QUANTUM.md](docs/POST_QUANTUM.md)) | ECDSA/BLS (Ethereum), Ed25519 (Solana, Cosmos): none post-quantum yet |
 | Mempool | Balance and nonce admission, replace-by-fee (+10%), TTL, O(log n) eviction | Similar (Geth txpool, CometBFT mempool) |
 | P2P | Gossipsub peer scoring, persistent node key, IP colocation penalty, per-validator consensus rate limit, `max_peers` | Mature peer scoring, years of DoS hardening |
 | Validator protection | Sentry-node topology documented; Render validators are private services | Sentries standard (Cosmos), MEV relays (Ethereum) |
@@ -132,7 +132,8 @@ Details: `docs/ECONOMICS.md`. A mainnet genesis should start with a realistic st
 
 **Comparable to mature chains (implemented and tested):**
 - deterministic BFT finality with the Tendermint lock rules;
-- VRF proposer selection;
+- post-quantum signatures and P2P encryption, which none of the chains compared here have yet;
+- ungrindable proposer randomness (hash-chain reveal);
 - EIP-1559 fee market and EVM compatibility;
 - state sync with trusted checkpoints;
 - slashing for double signing and downtime;

@@ -8,7 +8,7 @@ Minimal stdlib-only client for the Nebula modular blockchain RPC.
 pip install nebula-chain-sdk
 ```
 
-With optional Ed25519 signing support:
+With optional post-quantum (ML-DSA-65) signing support:
 
 ```bash
 pip install "nebula-chain-sdk[signing]"

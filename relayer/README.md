@@ -11,7 +11,7 @@ RPC node — can mint on its own: consensus checks every attestation.
    events and only considers a lock once it has `ETH_CONFIRMATIONS` blocks.
    Only native-ETH locks are bridged; amount and recipient come from the event.
 2. **Attest.** Signs `NEBULA_BRIDGE_MINT_V1 ‖ chain id ‖ ETH tx hash ‖
-   recipient ‖ amount` with its Ed25519 key and posts it to every configured
+   recipient ‖ amount` with its ML-DSA-65 key and posts it to every configured
    node (`POST /bridge/attestations`). Nodes keep only attestations with a
    valid signature from a genesis relayer.
 3. **Submit.** When `threshold` attestations are pooled
@@ -31,7 +31,7 @@ RPC node — can mint on its own: consensus checks every attestation.
 | `ETH_RPC_URL` | `http://127.0.0.1:9545` | Ethereum JSON-RPC |
 | `ETH_BRIDGE_ADDRESS` | — | `Bridge.sol` address |
 | `NEBULA_RPC_URLS` | `http://127.0.0.1:8545` | Comma-separated Nebula nodes |
-| `RELAYER_KEY` | — | Hex Ed25519 seed (must be in the genesis relayer set) |
+| `RELAYER_KEY` | — | Hex 32-byte ML-DSA-65 key seed (its public key must be in the genesis relayer set; see `node key-info`) |
 | `SUBMITTER_KEY` | relayer key | Hex seed of the account paying for mints |
 | `NEBULA_CHAIN_ID` | `1` | Chain id bound into attestations |
 | `ETH_CONFIRMATIONS` | `2` | Blocks a lock must be buried under |

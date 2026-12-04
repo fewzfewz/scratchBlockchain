@@ -121,7 +121,7 @@ Bridge address is auto-loaded in the UI from `/bridge-config.json`.
 |-------|------|
 | `/` | Home — 3D hero, live stats |
 | `/explorer` | Blocks, address lookup, validators, staking |
-| `/wallet` | Ed25519 wallet, send, tx history |
+| `/wallet` | ML-DSA-65 (post-quantum) wallet, send, tx history |
 | `/history` | Address transaction search |
 | `/deploy` | ERC20 / ERC721 deploy |
 | `/contracts` | Contract read/write |

@@ -205,25 +205,24 @@ mod tests {
     use super::*;
     use common::consensus_types::{validator_set_hash, CommitCertificate, Step, Vote};
     use common::types::Header;
-    use ed25519_dalek::Signer;
 
-    fn keys() -> Vec<ed25519_dalek::SigningKey> {
+    fn keys() -> Vec<common::crypto::SigningKey> {
         (20u8..24)
-            .map(|i| ed25519_dalek::SigningKey::from_bytes(&[i; 32]))
+            .map(|i| common::crypto::SigningKey::from_seed([i; 32]))
             .collect()
     }
 
-    fn set(keys: &[ed25519_dalek::SigningKey]) -> Vec<ValidatorInfo> {
+    fn set(keys: &[common::crypto::SigningKey]) -> Vec<ValidatorInfo> {
         keys.iter()
             .map(|k| ValidatorInfo {
-                public_key: k.verifying_key().to_bytes().to_vec(),
+                public_key: k.public_key(),
                 stake: 100,
                 slashed: false,
             })
             .collect()
     }
 
-    fn certify(block: &mut Block, signers: &[ed25519_dalek::SigningKey]) {
+    fn certify(block: &mut Block, signers: &[common::crypto::SigningKey]) {
         let hash = block.hash();
         let height = block.header.slot + 1;
         let precommits = signers
@@ -235,9 +234,9 @@ mod tests {
                     step: Step::Precommit,
                     block_hash: Some(hash),
                     signature: vec![],
-                    voter: k.verifying_key().to_bytes().to_vec(),
+                    voter: k.public_key(),
                 };
-                v.signature = k.sign(&v.signing_bytes()).to_bytes().to_vec();
+                v.signature = k.sign(&v.signing_bytes());
                 v
             })
             .collect();
@@ -255,7 +254,7 @@ mod tests {
     fn follows_a_committed_validator_set_change() {
         let old = keys();
         let new: Vec<_> = (30u8..33)
-            .map(|i| ed25519_dalek::SigningKey::from_bytes(&[i; 32]))
+            .map(|i| common::crypto::SigningKey::from_seed([i; 32]))
             .collect();
         let genesis = Block::genesis();
         let mut lc = LightClient::new(&genesis, set(&old)).unwrap();
@@ -327,7 +326,7 @@ mod tests {
 
         // Signed by keys outside the trusted set.
         let outsiders: Vec<_> = (40u8..44)
-            .map(|i| ed25519_dalek::SigningKey::from_bytes(&[i; 32]))
+            .map(|i| common::crypto::SigningKey::from_seed([i; 32]))
             .collect();
         let mut foreign = child(&b1, 4);
         certify(&mut foreign, &outsiders);

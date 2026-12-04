@@ -122,9 +122,8 @@ impl RpcServer {
         let dev = dev_only(&self.security);
         let admin = admin_only(&self.security);
         let dev_signer: Option<Arc<DevSigner>> = self.security.dev_funding_key.map(|seed| {
-            let key = ed25519_dalek::SigningKey::from_bytes(&seed);
-            let address =
-                common::crypto::derive_address_from_public_key(&key.verifying_key().to_bytes());
+            let key = common::crypto::SigningKey::from_seed(seed);
+            let address = common::crypto::derive_address_from_public_key(&key.public_key());
             Arc::new(DevSigner {
                 key,
                 address,

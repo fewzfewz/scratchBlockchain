@@ -61,6 +61,9 @@ pub struct ValidatorOutput {
     pub stake: u128,
     pub commission_rate: f64,
     pub public_key: String,
+    /// Proposer-seed chain anchor and length (`node key-info`).
+    pub seed_commitment: String,
+    pub seed_chain_length: u64,
     pub description: Option<String>,
     pub website: Option<String>,
 }
@@ -130,6 +133,8 @@ impl GenesisBuilder {
                         .map_err(|_| anyhow!("Invalid stake for {}: {}", v.address, v.stake))?,
                     commission_rate: v.commission_rate.parse().unwrap_or(0.05),
                     public_key: v.public_key.clone(),
+                    seed_commitment: v.seed_commitment.clone(),
+                    seed_chain_length: v.seed_chain_length,
                     description: v.description.clone(),
                     website: v.website.clone(),
                 })

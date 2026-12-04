@@ -607,9 +607,18 @@ pub struct BlockProducer {
     /// `header.next_validators_hash` for the next block, set by the node from
     /// the state trie (`staking::next_validators_hash`) before each proposal.
     pub next_validators_hash: [u8; 32],
+
+    /// Reveals left in this validator's seed chain (`seed_state`), set by
+    /// the node from the state trie before each proposal.
+    pub seed_remaining: u64,
 }
 
 impl BlockProducer {
+    /// The key this producer signs blocks with.
+    pub fn public_key(&self) -> Vec<u8> {
+        self.signing_key.public_key()
+    }
+
     /// Create a new block producer
     pub fn new(
         tx_pool: Arc<TxPool>,
@@ -626,6 +635,7 @@ impl BlockProducer {
             current_slot: 0,
             config,
             next_validators_hash: [0; 32],
+            seed_remaining: 0,
         }
     }
 
@@ -662,11 +672,7 @@ impl BlockProducer {
 
         // The base fee is fixed by the parent; a tx that cannot pay it (or
         // breaks another fee rule) would make the block invalid.
-        let base_fee = execution::gas::calculate_next_base_fee(
-            parent.header.gas_used,
-            self.config.max_gas_per_block,
-            parent.header.base_fee,
-        );
+        let base_fee = next_base_fee(&parent, self.config.max_gas_per_block);
 
         // Step 1: Get transactions from pool (AA bundles + MEV-ready +
         // regular), ordered by what they pay at this base fee.
@@ -678,8 +684,15 @@ impl BlockProducer {
         // Step 2: Calculate gas limits and filter transactions
         let mut total_gas_used = 0u64;
         let mut valid_transactions = Vec::new();
-        // Room for the header, last commit and message framing.
-        let mut bytes_left = common::types::MAX_BLOCK_BYTES.saturating_sub(128 * 1024);
+        // Room for the header, the last commit (the parent's certificate:
+        // ~5.3 KB of ML-DSA signature and key per validator) and framing.
+        let reserved = 64 * 1024
+            + parent
+                .commit
+                .as_ref()
+                .map(common::wire::encoded_len)
+                .unwrap_or(0);
+        let mut bytes_left = common::types::MAX_BLOCK_BYTES.saturating_sub(reserved);
 
         // A transaction that does not fit is skipped, never a reason to stop:
         // stopping let one oversized tx at the head of the fee order keep
@@ -752,17 +765,13 @@ impl BlockProducer {
             )
         };
         header.last_commit_hash = last_commit.as_ref().map(|c| c.hash()).unwrap_or([0; 32]);
-        header.proposer = self
-            .signing_key
-            .public_key()
-            .try_into()
-            .map_err(|_| "signing key is not a 32-byte Ed25519 key")?;
-        // VRF proof over the parent's seed: its unique output seeds the
-        // next height's proposer schedule.
-        header.seed_proof = self.signing_key.vrf_prove(&common::types::seed_alpha(
-            &parent.header.schedule_seed(),
-            header.slot,
-        ))?;
+        header.proposer = self.signing_key.public_key();
+        // Hash-chain reveal: opens our committed seed and, mixed with the
+        // parent's seed, seeds the next height's proposer schedule.
+        let reveal = self.signing_key.seed_reveal(self.seed_remaining)?;
+        header.seed_reveal = reveal.to_vec();
+        header.seed =
+            common::seed_reveal::next_seed(&parent.header.schedule_seed(), &header.seed_reveal);
 
         // Step 7: Sign the header
         header.signature = self.signing_key.sign_header(&header)?;
@@ -826,8 +835,7 @@ impl BlockProducer {
                     return false;
                 }
 
-                // Check signature length (ed25519 = 64 bytes)
-                if tx.signature.len() != 64 {
+                if tx.signature.len() != common::crypto::SIGNATURE_LEN {
                     warn!(
                         "Dropping tx with invalid signature length: {}",
                         tx.signature.len()
@@ -887,12 +895,14 @@ pub fn compute_extrinsics_root(transactions: &[Transaction]) -> [u8; 32] {
 /// commits to our current state root, its extrinsics root and base fee are
 /// right, it fits the gas limit, and every transaction authenticates (a block
 /// carrying an unauthenticated tx is invalid as a whole).
+#[allow(clippy::too_many_arguments)] // each input is a distinct consensus fact
 pub fn validate_block(
     block: &Block,
     parent: &Block,
     parent_validators: &[consensus::ValidatorInfo],
     expected_slot: u64,
     expected_state_root: &[u8; 32],
+    seed_commitment: &[u8; 32],
     chain_id: u64,
     max_gas_per_block: u64,
 ) -> Result<(), String> {
@@ -906,7 +916,9 @@ pub fn validate_block(
     if header.parent_hash != parent.hash() {
         return Err("parent hash does not match our tip".into());
     }
-    header.verify_seed_proof(&parent.header.schedule_seed())?;
+    // The proposer's reveal opens its commitment in the parent state, and
+    // the seed follows from it.
+    header.verify_seed(&parent.header.schedule_seed(), seed_commitment)?;
     if header.timestamp < parent.header.timestamp {
         return Err(format!(
             "timestamp {} is before the parent's {}",
@@ -942,11 +954,7 @@ pub fn validate_block(
     if header.extrinsics_root != compute_extrinsics_root(&block.extrinsics) {
         return Err("extrinsics root mismatch".into());
     }
-    let expected_base_fee = execution::gas::calculate_next_base_fee(
-        parent.header.gas_used,
-        max_gas_per_block,
-        parent.header.base_fee,
-    );
+    let expected_base_fee = next_base_fee(parent, max_gas_per_block);
     if header.base_fee != expected_base_fee {
         return Err(format!(
             "base fee {} != expected {}",
@@ -981,6 +989,28 @@ pub fn validate_block(
         ));
     }
     Ok(())
+}
+
+/// The base fee of the block after `parent` (EIP-1559 on block fullness).
+///
+/// Fullness is the larger of the parent's gas and its transaction bytes,
+/// the bytes scaled to gas (`bytes / MAX_BLOCK_BYTES * max_gas`). With
+/// ML-DSA signatures a transfer is about 5.3 KB, so blocks fill up by bytes
+/// (about 750 transfers in 4 MiB) well before the gas limit (1,428 at
+/// 21,000 gas each). Counting gas alone would leave the base fee falling
+/// while every block is full.
+pub fn next_base_fee(parent: &Block, max_gas_per_block: u64) -> u64 {
+    let bytes: u128 = parent
+        .extrinsics
+        .iter()
+        .map(|tx| common::wire::encoded_len(tx) as u128)
+        .sum();
+    let bytes_as_gas = bytes.saturating_mul(u128::from(max_gas_per_block))
+        / common::types::MAX_BLOCK_BYTES as u128;
+    let fullness = u64::try_from(bytes_as_gas)
+        .unwrap_or(u64::MAX)
+        .max(parent.header.gas_used);
+    execution::gas::calculate_next_base_fee(fullness, max_gas_per_block, parent.header.base_fee)
 }
 
 /// `header.gas_used`: the sum of the transactions' gas limits. It is what the
@@ -1063,7 +1093,7 @@ mod tests {
     const TEST_ROOT: [u8; 32] = [7u8; 32];
 
     fn make_test_setup() -> (BlockProducer, Arc<TxPool>) {
-        let signing_key = SigningKey::from_bytes(&[1u8; 32]).unwrap();
+        let signing_key = SigningKey::from_seed([1u8; 32]);
         let public_key = signing_key.public_key();
 
         let validator = ValidatorInfo {
@@ -1096,13 +1126,14 @@ mod tests {
 
         let tx_pool = Arc::new(TxPool::new(MempoolConfig::default(), vec![]));
 
-        let producer = BlockProducer::new(
+        let mut producer = BlockProducer::new(
             tx_pool.clone(),
             bft_engine,
             executor,
             signing_key,
             BlockProducerConfig::default(),
         );
+        producer.seed_remaining = TEST_CHAIN_LEN;
 
         (producer, tx_pool)
     }
@@ -1157,7 +1188,7 @@ mod tests {
         assert_eq!(result.unwrap().extrinsics.len(), 0);
     }
 
-    fn governance_vote_tx(key: &ed25519_dalek::SigningKey, nonce: u64) -> Transaction {
+    fn governance_vote_tx(key: &common::crypto::SigningKey, nonce: u64) -> Transaction {
         let mut tx = Transaction::simple_transfer([0u8; 20], [0u8; 20], 0, nonce, 1);
         tx.to = None;
         tx.payload = br#"{"action":"vote","proposal_id":1,"choice":"yes"}"#.to_vec();
@@ -1167,8 +1198,8 @@ mod tests {
     }
 
     /// Give the account of `key` 1 token, so its transactions can pay fees.
-    fn fund(chain_store: &ChainStore, key: &ed25519_dalek::SigningKey) -> [u8; 20] {
-        let addr = common::crypto::derive_address_from_public_key(&key.verifying_key().to_bytes());
+    fn fund(chain_store: &ChainStore, key: &common::crypto::SigningKey) -> [u8; 20] {
+        let addr = common::crypto::derive_address_from_public_key(&key.public_key());
         crate::accounts::store(chain_store, &addr, 10u128.pow(18), 0).unwrap();
         addr
     }
@@ -1190,11 +1221,10 @@ mod tests {
         let evm = EvmExecutor::with_store(Arc::new(InMemoryStore::default()), 1);
         let chain_store = Arc::new(ChainStore::new(Arc::new(MemDb::new())));
         let mut executor = BlockExecutor::new(evm, chain_store.clone());
-        let key = ed25519_dalek::SigningKey::from_bytes(&[21u8; 32]);
+        let key = common::crypto::SigningKey::from_seed([21u8; 32]);
         let sender = fund(&chain_store, &key);
-        let proposer_key = ed25519_dalek::SigningKey::from_bytes(&[22u8; 32]);
-        let proposer =
-            crate::accounts::address_of_public_key(&proposer_key.verifying_key().to_bytes());
+        let proposer_key = common::crypto::SigningKey::from_seed([22u8; 32]);
+        let proposer = crate::accounts::address_of_public_key(&proposer_key.public_key());
         let recipient = [9u8; 20];
 
         let mut vote = governance_vote_tx(&key, 0);
@@ -1209,7 +1239,7 @@ mod tests {
 
         let mut header = Header::new([0; 32], 1);
         header.base_fee = 400_000_000;
-        header.proposer = proposer_key.verifying_key().to_bytes();
+        header.proposer = proposer_key.public_key();
         let block = Block::new(header, vec![vote.clone(), too_big.clone(), ok.clone()]);
 
         let parties = [sender, proposer, recipient];
@@ -1242,7 +1272,7 @@ mod tests {
     /// cover its payload, makes the block invalid.
     #[test]
     fn fee_rules_are_enforced() {
-        let key = ed25519_dalek::SigningKey::from_bytes(&[23u8; 32]);
+        let key = common::crypto::SigningKey::from_seed([23u8; 32]);
         let mut tx = governance_vote_tx(&key, 0);
         assert!(tx.check_fee_rules(1_000_000_000).is_ok());
         assert!(tx.check_fee_rules(1_000_000_001).is_err(), "below base fee");
@@ -1257,10 +1287,10 @@ mod tests {
     /// so anyone could vote (or call) as any sender.
     #[test]
     fn test_unauthenticated_txs_are_rejected() {
-        let key = ed25519_dalek::SigningKey::from_bytes(&[5u8; 32]);
+        let key = common::crypto::SigningKey::from_seed([5u8; 32]);
         let valid = governance_vote_tx(&key, 0);
         let mut forged = governance_vote_tx(&key, 0);
-        forged.signature = vec![7u8; 64]; // right sender + key, signature not by that key
+        forged.signature = vec![7u8; common::crypto::SIGNATURE_LEN]; // right sender + key, signature not by that key
 
         let evm = EvmExecutor::with_store(Arc::new(InMemoryStore::default()), 1);
         let chain_store = Arc::new(ChainStore::new(Arc::new(MemDb::new())));
@@ -1287,7 +1317,7 @@ mod tests {
     /// so a signed vote cannot be replayed (in the same block or a later one).
     #[test]
     fn test_governance_tx_replay_is_rejected() {
-        let key = ed25519_dalek::SigningKey::from_bytes(&[5u8; 32]);
+        let key = common::crypto::SigningKey::from_seed([5u8; 32]);
         let first = governance_vote_tx(&key, 0);
         let second = governance_vote_tx(&key, 1);
 
@@ -1329,7 +1359,7 @@ mod tests {
     }
 
     fn signed_transfer(seed: u8, nonce: u64) -> Transaction {
-        let key = ed25519_dalek::SigningKey::from_bytes(&[seed; 32]);
+        let key = common::crypto::SigningKey::from_seed([seed; 32]);
         let mut tx = Transaction::simple_transfer([0; 20], [9; 20], 1, nonce, 1);
         tx.max_priority_fee_per_gas = 1_000_000_000;
         tx.sign_with(&key);
@@ -1345,18 +1375,67 @@ mod tests {
         assert_eq!(block.header.state_root, TEST_ROOT);
         assert_eq!(block.extrinsics.len(), 1);
 
-        let ok = validate_block(&block, &parent, &[], 0, &TEST_ROOT, 1, 30_000_000);
+        let ok = validate_block(
+            &block,
+            &parent,
+            &[],
+            0,
+            &TEST_ROOT,
+            &test_anchor(),
+            1,
+            30_000_000,
+        );
         assert!(ok.is_ok(), "{:?}", ok);
 
         // A node whose state differs rejects it.
-        assert!(validate_block(&block, &parent, &[], 0, &[8u8; 32], 1, 30_000_000).is_err());
+        assert!(validate_block(
+            &block,
+            &parent,
+            &[],
+            0,
+            &[8u8; 32],
+            &test_anchor(),
+            1,
+            30_000_000
+        )
+        .is_err());
 
         // Wrong slot / chain id / tampered tx list.
-        assert!(validate_block(&block, &parent, &[], 1, &TEST_ROOT, 1, 30_000_000).is_err());
-        assert!(validate_block(&block, &parent, &[], 0, &TEST_ROOT, 2, 30_000_000).is_err());
+        assert!(validate_block(
+            &block,
+            &parent,
+            &[],
+            1,
+            &TEST_ROOT,
+            &test_anchor(),
+            1,
+            30_000_000
+        )
+        .is_err());
+        assert!(validate_block(
+            &block,
+            &parent,
+            &[],
+            0,
+            &TEST_ROOT,
+            &test_anchor(),
+            2,
+            30_000_000
+        )
+        .is_err());
         let mut extra = block.clone();
         extra.extrinsics.push(signed_transfer(4, 0));
-        assert!(validate_block(&extra, &parent, &[], 0, &TEST_ROOT, 1, 30_000_000).is_err());
+        assert!(validate_block(
+            &extra,
+            &parent,
+            &[],
+            0,
+            &TEST_ROOT,
+            &test_anchor(),
+            1,
+            30_000_000
+        )
+        .is_err());
     }
 
     /// A block carrying the same tx twice is invalid, even when its root and
@@ -1367,48 +1446,99 @@ mod tests {
         pool.add_transaction(signed_transfer(3, 0)).unwrap();
         let parent = producer.block_executor.latest_block().unwrap();
         let mut block = producer.produce_block().await.unwrap();
-        assert!(validate_block(&block, &parent, &[], 0, &TEST_ROOT, 1, 30_000_000).is_ok());
+        assert!(validate_block(
+            &block,
+            &parent,
+            &[],
+            0,
+            &TEST_ROOT,
+            &test_anchor(),
+            1,
+            30_000_000
+        )
+        .is_ok());
 
         let dup = block.extrinsics[0].clone();
         block.extrinsics.push(dup);
         block.header.extrinsics_root = compute_extrinsics_root(&block.extrinsics);
-        let key = SigningKey::from_bytes(&[1u8; 32]).unwrap();
+        let key = SigningKey::from_seed([1u8; 32]);
         block.header.signature = key.sign(&block.header.hash());
 
-        let err = validate_block(&block, &parent, &[], 0, &TEST_ROOT, 1, 30_000_000)
-            .expect_err("duplicate tx must be rejected");
+        let err = validate_block(
+            &block,
+            &parent,
+            &[],
+            0,
+            &TEST_ROOT,
+            &test_anchor(),
+            1,
+            30_000_000,
+        )
+        .expect_err("duplicate tx must be rejected");
         assert!(err.contains("more than once"), "{}", err);
     }
 
-    /// A produced block carries a valid VRF seed proof; a missing proof, one
-    /// for another parent, or one by another key makes the block invalid.
+    /// A produced block reveals the next link of its proposer's seed chain;
+    /// a missing reveal, a seed for another parent, or another key's reveal
+    /// makes the block invalid.
     #[tokio::test]
-    async fn block_seed_proof_is_required_and_checked() {
+    async fn block_seed_reveal_is_required_and_checked() {
         let (mut producer, _pool) = make_test_setup();
         let parent = producer.block_executor.latest_block().unwrap();
         let block = producer.produce_block().await.unwrap();
-        assert_eq!(block.header.seed_proof.len(), common::vrf::PROOF_LEN);
-        assert!(validate_block(&block, &parent, &[], 0, &TEST_ROOT, 1, 30_000_000).is_ok());
+        assert_eq!(
+            block.header.seed_reveal.len(),
+            common::seed_reveal::REVEAL_LEN
+        );
+        assert!(validate_block(
+            &block,
+            &parent,
+            &[],
+            0,
+            &TEST_ROOT,
+            &test_anchor(),
+            1,
+            30_000_000
+        )
+        .is_ok());
         assert_ne!(block.header.schedule_seed(), parent.header.schedule_seed());
 
-        let key = SigningKey::from_bytes(&[1u8; 32]).unwrap();
+        let key = SigningKey::from_seed([1u8; 32]);
         let check = |mut b: Block| {
             b.header.signature = key.sign(&b.header.hash());
-            validate_block(&b, &parent, &[], 0, &TEST_ROOT, 1, 30_000_000)
+            validate_block(
+                &b,
+                &parent,
+                &[],
+                0,
+                &TEST_ROOT,
+                &test_anchor(),
+                1,
+                30_000_000,
+            )
         };
         let mut missing = block.clone();
-        missing.header.seed_proof.clear();
-        assert!(check(missing).unwrap_err().contains("VRF"));
+        missing.header.seed_reveal.clear();
+        assert!(check(missing).unwrap_err().contains("seed"));
 
         let mut wrong_parent = block.clone();
         let mut other = parent.clone();
         other.header.timestamp += 1;
-        add_seed_proof(&mut wrong_parent.header, &other, [1u8; 32]);
-        assert!(check(wrong_parent).unwrap_err().contains("VRF"));
+        add_seed_reveal(&mut wrong_parent.header, &other, [1u8; 32]);
+        assert!(check(wrong_parent).unwrap_err().contains("schedule seed"));
 
         let mut other_key = block.clone();
-        add_seed_proof(&mut other_key.header, &parent, [2u8; 32]);
-        assert!(check(other_key).unwrap_err().contains("VRF"));
+        add_seed_reveal(&mut other_key.header, &parent, [2u8; 32]);
+        assert!(check(other_key).unwrap_err().contains("committed seed"));
+
+        // The next reveal opens the one just made, not the anchor.
+        let chain = common::seed_reveal::RevealChain::for_key(&[1u8; 32], TEST_CHAIN_LEN);
+        let next = chain.reveal(TEST_CHAIN_LEN - 1).unwrap();
+        assert!(common::seed_reveal::verify(
+            &block.header.seed_reveal.clone().try_into().unwrap(),
+            &next
+        ));
+        assert!(!common::seed_reveal::verify(&test_anchor(), &next));
     }
 
     /// The proposer sets a real timestamp; one before the parent's or far
@@ -1422,27 +1552,55 @@ mod tests {
             block.header.timestamp >= unix_now_secs() - 5,
             "set to the wall clock"
         );
-        assert!(validate_block(&block, &parent, &[], 0, &TEST_ROOT, 1, 30_000_000).is_ok());
+        assert!(validate_block(
+            &block,
+            &parent,
+            &[],
+            0,
+            &TEST_ROOT,
+            &test_anchor(),
+            1,
+            30_000_000
+        )
+        .is_ok());
 
-        let key = SigningKey::from_bytes(&[1u8; 32]).unwrap();
+        let key = SigningKey::from_seed([1u8; 32]);
         let resign = |mut b: Block, ts: u64| {
             b.header.timestamp = ts;
             b.header.signature = key.sign(&b.header.hash());
             b
         };
         let future = resign(block.clone(), unix_now_secs() + MAX_FUTURE_DRIFT_SECS + 60);
-        let err = validate_block(&future, &parent, &[], 0, &TEST_ROOT, 1, 30_000_000)
-            .expect_err("far-future timestamp");
+        let err = validate_block(
+            &future,
+            &parent,
+            &[],
+            0,
+            &TEST_ROOT,
+            &test_anchor(),
+            1,
+            30_000_000,
+        )
+        .expect_err("far-future timestamp");
         assert!(err.contains("ahead"), "{}", err);
 
         let mut late_parent = parent.clone();
         late_parent.header.timestamp = block.header.timestamp + 10;
         let mut child = resign(block, late_parent.header.timestamp - 1);
         child.header.parent_hash = late_parent.hash();
-        add_seed_proof(&mut child.header, &late_parent, [1u8; 32]);
+        add_seed_reveal(&mut child.header, &late_parent, [1u8; 32]);
         child.header.signature = key.sign(&child.header.hash());
-        let err = validate_block(&child, &late_parent, &[], 0, &TEST_ROOT, 1, 30_000_000)
-            .expect_err("timestamp before the parent");
+        let err = validate_block(
+            &child,
+            &late_parent,
+            &[],
+            0,
+            &TEST_ROOT,
+            &test_anchor(),
+            1,
+            30_000_000,
+        )
+        .expect_err("timestamp before the parent");
         assert!(err.contains("before the parent"), "{}", err);
     }
 
@@ -1452,7 +1610,7 @@ mod tests {
     async fn oversized_tx_does_not_stop_block_building() {
         let (mut producer, pool) = make_test_setup();
         let big = |seed: u8, tip: u64| {
-            let key = ed25519_dalek::SigningKey::from_bytes(&[seed; 32]);
+            let key = common::crypto::SigningKey::from_seed([seed; 32]);
             let mut tx = Transaction::simple_transfer([0; 20], [9; 20], 1, 0, 1);
             tx.gas_limit = 20_000_000;
             tx.max_fee_per_gas = tip;
@@ -1481,7 +1639,7 @@ mod tests {
     #[test]
     fn pool_rejects_gas_limit_outside_block_bounds() {
         let (_producer, pool) = make_test_setup();
-        let key = ed25519_dalek::SigningKey::from_bytes(&[13; 32]);
+        let key = common::crypto::SigningKey::from_seed([13; 32]);
         let mut tx = Transaction::simple_transfer([0; 20], [9; 20], 1, 0, 1);
         tx.max_priority_fee_per_gas = 1_000_000_000;
         tx.gas_limit = 30_000_001;
@@ -1496,12 +1654,11 @@ mod tests {
     }
 
     fn precommit_cert(
-        keys: &[ed25519_dalek::SigningKey],
+        keys: &[common::crypto::SigningKey],
         height: u64,
         block_hash: [u8; 32],
     ) -> common::consensus_types::CommitCertificate {
         use common::consensus_types::{CommitCertificate, Step, Vote};
-        use ed25519_dalek::Signer;
         let precommits = keys
             .iter()
             .map(|k| {
@@ -1511,9 +1668,9 @@ mod tests {
                     step: Step::Precommit,
                     block_hash: Some(block_hash),
                     signature: vec![],
-                    voter: k.verifying_key().to_bytes().to_vec(),
+                    voter: k.public_key(),
                 };
-                v.signature = k.sign(&v.signing_bytes()).to_bytes().to_vec();
+                v.signature = k.sign(&v.signing_bytes());
                 v
             })
             .collect();
@@ -1528,12 +1685,12 @@ mod tests {
     #[test]
     fn last_commit_must_be_committed_and_carry_a_quorum() {
         let keys: Vec<_> = (10u8..14)
-            .map(|i| ed25519_dalek::SigningKey::from_bytes(&[i; 32]))
+            .map(|i| common::crypto::SigningKey::from_seed([i; 32]))
             .collect();
         let set: Vec<ValidatorInfo> = keys
             .iter()
             .map(|k| ValidatorInfo {
-                public_key: k.verifying_key().to_bytes().to_vec(),
+                public_key: k.public_key(),
                 stake: 100,
                 slashed: false,
             })
@@ -1575,14 +1732,46 @@ mod tests {
     }
 
     /// Attach the proposer's VRF seed proof (secret key `seed`) for `parent`.
-    fn add_seed_proof(header: &mut Header, parent: &Block, seed: [u8; 32]) {
-        header.seed_proof = common::vrf::prove(
-            &seed,
-            &common::types::seed_alpha(&parent.header.schedule_seed(), header.slot),
-        )
-        .unwrap()
-        .0
-        .to_vec();
+    /// Seed-chain length registered for test keys.
+    const TEST_CHAIN_LEN: u64 = 16;
+
+    /// The commitment of the test producer's key (`[1u8; 32]`).
+    fn test_anchor() -> [u8; 32] {
+        anchor_of([1u8; 32])
+    }
+
+    fn anchor_of(seed: [u8; 32]) -> [u8; 32] {
+        common::seed_reveal::RevealChain::for_key(&seed, TEST_CHAIN_LEN).anchor()
+    }
+
+    /// Give `header` the first reveal of key `seed`'s chain on `parent`.
+    fn add_seed_reveal(header: &mut Header, parent: &Block, seed: [u8; 32]) {
+        let reveal = common::seed_reveal::RevealChain::for_key(&seed, TEST_CHAIN_LEN)
+            .reveal(TEST_CHAIN_LEN)
+            .unwrap();
+        header.seed_reveal = reveal.to_vec();
+        header.seed = common::seed_reveal::next_seed(&parent.header.schedule_seed(), &reveal);
+    }
+
+    /// Blocks full by bytes raise the base fee even though their gas is
+    /// under the target.
+    #[test]
+    fn base_fee_follows_bytes_as_well_as_gas() {
+        let mut parent = Block::genesis();
+        parent.header.base_fee = 1_000_000_000;
+        let empty = next_base_fee(&parent, 30_000_000);
+        assert!(empty < parent.header.base_fee);
+
+        let tx = signed_transfer(3, 0);
+        let per_tx = common::wire::encoded_len(&tx);
+        let n = common::types::MAX_BLOCK_BYTES * 9 / 10 / per_tx;
+        parent.extrinsics = vec![tx; n];
+        parent.header.gas_used = 21_000 * n as u64;
+        assert!(
+            parent.header.gas_used < 15_000_000,
+            "gas alone is under target"
+        );
+        assert!(next_base_fee(&parent, 30_000_000) > parent.header.base_fee);
     }
 
     #[test]
@@ -1592,21 +1781,24 @@ mod tests {
         forged.value = 1_000;
         let mut header = Header::new(parent.hash(), 0);
         header.state_root = TEST_ROOT;
-        header.base_fee = execution::gas::calculate_next_base_fee(
-            parent.header.gas_used,
-            30_000_000,
-            parent.header.base_fee,
-        );
+        header.base_fee = next_base_fee(&parent, 30_000_000);
         header.extrinsics_root = compute_extrinsics_root(std::slice::from_ref(&forged));
-        let key = ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]);
-        header.proposer = key.verifying_key().to_bytes();
-        add_seed_proof(&mut header, &parent, [9u8; 32]);
-        header.signature = {
-            use ed25519_dalek::Signer;
-            key.sign(&header.hash()).to_bytes().to_vec()
-        };
+        let key = common::crypto::SigningKey::from_seed([9u8; 32]);
+        header.proposer = key.public_key();
+        add_seed_reveal(&mut header, &parent, [9u8; 32]);
+        header.signature = key.sign(&header.hash());
         let block = Block::new(header, vec![forged]);
-        let err = validate_block(&block, &parent, &[], 0, &TEST_ROOT, 1, 30_000_000).unwrap_err();
+        let err = validate_block(
+            &block,
+            &parent,
+            &[],
+            0,
+            &TEST_ROOT,
+            &anchor_of([9u8; 32]),
+            1,
+            30_000_000,
+        )
+        .unwrap_err();
         assert!(err.contains("Invalid signature"), "{}", err);
     }
 
@@ -1615,22 +1807,29 @@ mod tests {
     #[test]
     fn oversized_block_is_invalid() {
         let parent = Block::genesis();
-        let key = ed25519_dalek::SigningKey::from_bytes(&[3u8; 32]);
+        let key = common::crypto::SigningKey::from_seed([3u8; 32]);
         let mut big = Transaction::simple_transfer([0; 20], [9; 20], 1, 0, 1);
         big.payload = vec![7u8; common::types::MAX_BLOCK_BYTES + 1];
         big.sign_with(&key);
         let mut header = Header::new(parent.hash(), 0);
         header.state_root = TEST_ROOT;
         header.extrinsics_root = compute_extrinsics_root(std::slice::from_ref(&big));
-        let proposer = ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]);
-        header.proposer = proposer.verifying_key().to_bytes();
-        add_seed_proof(&mut header, &parent, [9u8; 32]);
-        header.signature = {
-            use ed25519_dalek::Signer;
-            proposer.sign(&header.hash()).to_bytes().to_vec()
-        };
+        let proposer = common::crypto::SigningKey::from_seed([9u8; 32]);
+        header.proposer = proposer.public_key();
+        add_seed_reveal(&mut header, &parent, [9u8; 32]);
+        header.signature = proposer.sign(&header.hash());
         let block = Block::new(header, vec![big]);
-        let err = validate_block(&block, &parent, &[], 0, &TEST_ROOT, 1, 30_000_000).unwrap_err();
+        let err = validate_block(
+            &block,
+            &parent,
+            &[],
+            0,
+            &TEST_ROOT,
+            &anchor_of([9u8; 32]),
+            1,
+            30_000_000,
+        )
+        .unwrap_err();
         assert!(err.contains("over the"), "{}", err);
     }
 
@@ -1663,9 +1862,8 @@ mod tests {
             1,
         );
         let mut executor = BlockExecutor::new(evm, chain_store.clone());
-        let key = ed25519_dalek::SigningKey::from_bytes(&[21u8; 32]);
-        let sender =
-            common::crypto::derive_address_from_public_key(&key.verifying_key().to_bytes());
+        let key = common::crypto::SigningKey::from_seed([21u8; 32]);
+        let sender = common::crypto::derive_address_from_public_key(&key.public_key());
         let funded = 10u128.pow(18);
         crate::accounts::store(&chain_store, &sender, funded, 0).unwrap();
 
@@ -1714,9 +1912,8 @@ mod tests {
     fn self_transfer_does_not_mint() {
         let evm = EvmExecutor::with_store(Arc::new(InMemoryStore::default()), 1);
         let chain_store = Arc::new(ChainStore::new(Arc::new(MemDb::new())));
-        let key = ed25519_dalek::SigningKey::from_bytes(&[6u8; 32]);
-        let sender =
-            common::crypto::derive_address_from_public_key(&key.verifying_key().to_bytes());
+        let key = common::crypto::SigningKey::from_seed([6u8; 32]);
+        let sender = common::crypto::derive_address_from_public_key(&key.public_key());
         crate::accounts::store(&chain_store, &sender, 10u128.pow(18), 0).unwrap();
 
         let mut tx = Transaction::simple_transfer(sender, sender, 500, 0, 1);

@@ -1,4 +1,3 @@
-use ed25519_dalek::{Signature as Ed25519Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -6,34 +5,29 @@ use sha2::{Digest, Sha256};
 pub type Hash = [u8; 32];
 pub type Address = [u8; 20];
 pub type Signature = Vec<u8>; // Changed from [u8; 64] to avoid serde limit
-pub type PublicKey = [u8; 32];
+/// ML-DSA-65 public key (`crypto::PUBLIC_KEY_LEN` = 1,952 bytes).
+pub type PublicKey = Vec<u8>;
 
 /// Domain tags keep transaction and header hashes from ever colliding with each
 /// other (or with any other signed message), and version the encodings.
 /// V2: `value` is a u128 (16 little-endian bytes in the hash), was a u64.
-pub const TX_DOMAIN: &[u8] = b"NEBULA_TX_V2";
+/// V3: ML-DSA public keys (length-prefixed in the hash).
+pub const TX_DOMAIN: &[u8] = b"NEBULA_TX_V3";
 
 /// Largest block, as encoded on the wire (JSON). Proposals and blocks are
 /// gossiped whole, so this must stay below the gossip message limit; a block
 /// over it would be dropped by every peer and its round could never finish.
-pub const MAX_BLOCK_BYTES: usize = 1024 * 1024;
+///
+/// 4 MiB since post-quantum signatures: a transfer is ~5.4 KB on the wire
+/// (1,952-byte key + 3,309-byte signature), so 1 MiB held only ~190.
+pub const MAX_BLOCK_BYTES: usize = 4 * 1024 * 1024;
 /// V2 adds `timestamp`.
-pub const HEADER_DOMAIN: &[u8] = b"NEBULA_HEADER_V3";
+/// V4: ML-DSA keys, a hash-chain reveal and the schedule seed instead of
+/// a VRF proof.
+pub const HEADER_DOMAIN: &[u8] = b"NEBULA_HEADER_V4";
 
-/// Domain of the proposer-schedule seed (`Header::schedule_seed`) and of the
-/// VRF input (`seed_alpha`).
+/// Domain of the genesis proposer-schedule seed (`Header::schedule_seed`).
 pub const SEED_DOMAIN: &[u8] = b"NEBULA_SEED_V1";
-
-/// VRF input for the block at `slot` built on a parent whose schedule seed is
-/// `parent_seed`. Bound to the chain ID, like every consensus signature.
-pub fn seed_alpha(parent_seed: &Hash, slot: u64) -> Vec<u8> {
-    let mut alpha = Vec::with_capacity(SEED_DOMAIN.len() + 48);
-    alpha.extend_from_slice(SEED_DOMAIN);
-    alpha.extend_from_slice(&crate::consensus_types::consensus_chain_id().to_le_bytes());
-    alpha.extend_from_slice(parent_seed);
-    alpha.extend_from_slice(&slot.to_le_bytes());
-    alpha
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Header {
@@ -43,6 +37,7 @@ pub struct Header {
     pub slot: u64,
     pub epoch: u64,
     pub validator_set_id: u64,
+    #[serde(with = "serde_bytes")]
     pub signature: Signature,
     pub gas_used: u64, // Total gas used in block
     pub base_fee: u64, // Base fee per gas (EIP-1559)
@@ -56,11 +51,11 @@ pub struct Header {
     /// previous block's precommits are fixed by this header's signature.
     #[serde(default)]
     pub last_commit_hash: Hash,
-    /// Ed25519 key of the validator that proposed (and signs) this block.
+    /// ML-DSA key of the validator that proposed (and signs) this block.
     /// Part of the hash: two proposers can otherwise build byte-identical
     /// blocks (e.g. empty ones on the same parent), and nodes then disagreed
     /// about who proposed the block they finalized — and so about rewards.
-    #[serde(default)]
+    #[serde(default, with = "serde_bytes")]
     pub proposer: PublicKey,
     /// `consensus_types::validator_set_hash` of the set that certifies the
     /// *next* block. Validator-set changes take effect only at epoch
@@ -68,14 +63,16 @@ pub struct Header {
     /// a light client uses it to follow set changes.
     #[serde(default)]
     pub next_validators_hash: Hash,
-    /// The proposer's VRF proof (`vrf`, 80 bytes) over
-    /// `seed_alpha(parent's schedule seed, slot)`. Its output seeds the
-    /// proposer schedule of the next height. A VRF has exactly one valid
-    /// output per key and input, so the proposer cannot grind it (with the
-    /// parent hash as the seed it could, by varying its block). Empty only
-    /// for genesis.
+    /// The proposer's hash-chain reveal (`seed_reveal`, 32 bytes): the
+    /// preimage of its current commitment in the chain state. Fixed in
+    /// advance, so the proposer cannot grind it. Empty only for genesis.
+    #[serde(default, with = "serde_bytes")]
+    pub seed_reveal: Vec<u8>,
+    /// Proposer-schedule seed for the next height:
+    /// `seed_reveal::next_seed(parent's seed, seed_reveal)`. Checked by
+    /// `verify_seed`.
     #[serde(default)]
-    pub seed_proof: Vec<u8>,
+    pub seed: Hash,
 }
 
 impl Header {
@@ -92,41 +89,40 @@ impl Header {
             base_fee: 1_000_000_000, // 1 Gwei default
             timestamp: 0,
             last_commit_hash: [0; 32],
-            proposer: [0; 32],
+            proposer: Vec::new(),
             next_validators_hash: [0; 32],
-            seed_proof: Vec::new(),
+            seed_reveal: Vec::new(),
+            seed: [0; 32],
         }
     }
 
-    /// Seed of the proposer schedule for the height after this block. From
-    /// the VRF output if the header carries a proof (checked by
-    /// `verify_seed_proof` before the block is accepted), else from the
-    /// header hash (genesis).
+    /// Seed of the proposer schedule for the height after this block: the
+    /// `seed` field once a reveal is present (checked by `verify_seed`
+    /// before the block is accepted), else from the header hash (genesis).
     pub fn schedule_seed(&self) -> Hash {
+        if !self.seed_reveal.is_empty() {
+            return self.seed;
+        }
         let mut h = Sha256::new();
         h.update(SEED_DOMAIN);
-        match crate::vrf::proof_output(&self.seed_proof) {
-            Some(output) => {
-                h.update(b"vrf");
-                h.update(output);
-            }
-            None => {
-                h.update(b"hash");
-                h.update(self.hash());
-            }
-        }
+        h.update(b"hash");
+        h.update(self.hash());
         h.finalize().into()
     }
 
-    /// Check the VRF proof against the proposer's key and the parent's seed.
-    pub fn verify_seed_proof(&self, parent_seed: &Hash) -> Result<(), String> {
-        crate::vrf::verify(
-            &self.proposer,
-            &seed_alpha(parent_seed, self.slot),
-            &self.seed_proof,
-        )
-        .map(|_| ())
-        .ok_or_else(|| format!("block {} has an invalid VRF seed proof", self.slot))
+    /// Check the reveal against the proposer's current commitment (from the
+    /// parent state) and the seed against the parent's seed.
+    pub fn verify_seed(&self, parent_seed: &Hash, commitment: &Hash) -> Result<(), String> {
+        if !crate::seed_reveal::verify(commitment, &self.seed_reveal) {
+            return Err(format!(
+                "block {} does not reveal its proposer's committed seed",
+                self.slot
+            ));
+        }
+        if self.seed != crate::seed_reveal::next_seed(parent_seed, &self.seed_reveal) {
+            return Err(format!("block {} has a wrong schedule seed", self.slot));
+        }
+        Ok(())
     }
 
     /// Canonical, domain-separated header hash. Covers every field except the
@@ -144,10 +140,12 @@ impl Header {
         hasher.update(self.base_fee.to_le_bytes());
         hasher.update(self.timestamp.to_le_bytes());
         hasher.update(self.last_commit_hash);
-        hasher.update(self.proposer);
+        hasher.update((self.proposer.len() as u64).to_le_bytes());
+        hasher.update(&self.proposer);
         hasher.update(self.next_validators_hash);
-        hasher.update((self.seed_proof.len() as u64).to_le_bytes());
-        hasher.update(&self.seed_proof);
+        hasher.update((self.seed_reveal.len() as u64).to_le_bytes());
+        hasher.update(&self.seed_reveal);
+        hasher.update(self.seed);
         hasher.finalize().into()
     }
 
@@ -162,9 +160,14 @@ impl Header {
 pub struct Transaction {
     pub sender: Address,
     pub nonce: u64,
-    /// Ed25519 key that signed the transaction; `sender` must be derived from it.
+    /// ML-DSA-65 key that signed the transaction; `sender` must be derived
+    /// from it. Byte fields are binary on the wire (MessagePack `bin`), not
+    /// arrays: a signature is 3,309 bytes.
+    #[serde(with = "serde_bytes")]
     pub public_key: PublicKey,
+    #[serde(with = "serde_bytes")]
     pub payload: Vec<u8>,
+    #[serde(with = "serde_bytes")]
     pub signature: Vec<u8>,
 
     // Gas fields (EIP-1559 style)
@@ -250,7 +253,8 @@ impl Transaction {
         hasher.update(TX_DOMAIN);
         hasher.update(self.sender);
         hasher.update(self.nonce.to_le_bytes());
-        hasher.update(self.public_key);
+        hasher.update((self.public_key.len() as u64).to_le_bytes());
+        hasher.update(&self.public_key);
         hasher.update((self.payload.len() as u64).to_le_bytes());
         hasher.update(&self.payload);
         hasher.update(self.gas_limit.to_le_bytes());
@@ -274,30 +278,16 @@ impl Transaction {
         hasher.finalize().into()
     }
 
-    /// Verify transaction signature using the public key derived from sender address
-    pub fn verify(&self, public_key: &PublicKey) -> bool {
-        if self.signature.len() != 64 {
-            return false;
-        }
-
-        let Ok(verifying_key) = VerifyingKey::from_bytes(public_key) else {
-            return false;
-        };
-
-        let Ok(signature) = Ed25519Signature::from_slice(&self.signature) else {
-            return false;
-        };
-
-        let message = self.hash();
-        verifying_key.verify_strict(&message, &signature).is_ok()
+    /// Verify the signature over `self.hash()` with `public_key`.
+    pub fn verify(&self, public_key: &[u8]) -> bool {
+        crate::crypto::verify_signature(public_key, &self.hash(), &self.signature).is_ok()
     }
 
     /// Set `public_key` and `sender` from `key`, then sign `self.hash()`.
-    pub fn sign_with(&mut self, key: &ed25519_dalek::SigningKey) {
-        use ed25519_dalek::Signer;
-        self.public_key = key.verifying_key().to_bytes();
+    pub fn sign_with(&mut self, key: &crate::crypto::SigningKey) {
+        self.public_key = key.public_key();
         self.sender = crate::crypto::derive_address_from_public_key(&self.public_key);
-        self.signature = key.sign(&self.hash()).to_bytes().to_vec();
+        self.signature = key.sign(&self.hash());
     }
 
     /// Create a simple transfer transaction with default gas values
@@ -311,7 +301,7 @@ impl Transaction {
         Self {
             sender,
             nonce,
-            public_key: [0; 32],
+            public_key: Vec::new(),
             payload: vec![],
             signature: vec![],
             gas_limit: 21_000,
@@ -328,9 +318,9 @@ impl Transaction {
         Self {
             sender,
             nonce,
-            public_key: [0; 32],
+            public_key: Vec::new(),
             payload: vec![],
-            signature: vec![0; 64],
+            signature: vec![0; crate::crypto::SIGNATURE_LEN],
             gas_limit: 21_000,
             max_fee_per_gas: 10_000_000_000,         // 10 Gwei
             max_priority_fee_per_gas: 2_000_000_000, // 2 Gwei
@@ -418,7 +408,15 @@ pub struct GenesisValidator {
     /// Fraction in `[0, 1]` (0.1 = 10%). Stored on chain as a whole percent
     /// via [`GenesisValidator::commission_percent`].
     pub commission_rate: f64,
+    /// Hex ML-DSA-65 public key.
     pub public_key: String,
+    /// Hex anchor of the validator's seed hash chain
+    /// (`seed_reveal::RevealChain::anchor`); `node key-gen` prints it.
+    #[serde(default)]
+    pub seed_commitment: String,
+    /// Number of reveals in that chain.
+    #[serde(default)]
+    pub seed_chain_length: u64,
 }
 
 impl GenesisValidator {
@@ -550,6 +548,8 @@ mod tests {
             stake: 1,
             commission_rate: rate,
             public_key: String::new(),
+            seed_commitment: String::new(),
+            seed_chain_length: 0,
         };
         assert_eq!(v(0.1).commission_percent(), Some(10));
         assert_eq!(v(0.29).commission_percent(), Some(29)); // truncated to 28 before
@@ -571,7 +571,7 @@ mod tests {
         assert_ne!(header.hash(), other.hash());
         // The proposer signature is over the hash, so it must not be part of it.
         let mut signed = header.clone();
-        signed.signature = vec![1; 64];
+        signed.signature = vec![1; crate::crypto::SIGNATURE_LEN];
         assert_eq!(header.hash(), signed.hash());
     }
 
@@ -593,7 +593,7 @@ mod tests {
         let tx = Transaction {
             sender: [0x11; 20],
             nonce: 7,
-            public_key: [0x22; 32],
+            public_key: vec![0x22; 32],
             payload: vec![1, 2, 3],
             signature: vec![],
             gas_limit: 21_000,
@@ -605,7 +605,7 @@ mod tests {
         };
         assert_eq!(
             hex::encode(tx.hash()),
-            "ef991ddc8fa5ea6c2c2f1dad55e26ee28f355fa05dabe1381e576c14bab2d8a9"
+            "b136134930785e6d01a1b5a59bd1b812ef7e21d5bcd99eaf5f4eb09d87f9d381"
         );
         let bare = Transaction {
             chain_id: None,
@@ -615,7 +615,7 @@ mod tests {
         };
         assert_eq!(
             hex::encode(bare.hash()),
-            "7d44d86eea8ef9cc6235d8a8a65858025bc39680f12233e1908c79663a4bb73a"
+            "fc338dce20d1042e52ef429320e1f69b95121a85d5c5b93fe90cf8bdd8243226"
         );
     }
 }
@@ -652,11 +652,10 @@ mod header_proposer_tests {
     #[test]
     fn identical_blocks_from_different_proposers_have_different_hashes() {
         let sign = |seed: u8| {
-            let key = ed25519_dalek::SigningKey::from_bytes(&[seed; 32]);
+            let key = crate::crypto::SigningKey::from_seed([seed; 32]);
             let mut h = Header::new([1; 32], 5);
-            h.proposer = key.verifying_key().to_bytes();
-            use ed25519_dalek::Signer;
-            h.signature = key.sign(&h.hash()).to_bytes().to_vec();
+            h.proposer = key.public_key();
+            h.signature = key.sign(&h.hash());
             h
         };
         let (a, b) = (sign(1), sign(2));
@@ -665,7 +664,7 @@ mod header_proposer_tests {
 
         // Claiming someone else as proposer breaks the signature.
         let mut forged = a.clone();
-        forged.proposer = b.proposer;
+        forged.proposer = b.proposer.clone();
         assert!(!forged.verify_proposer_signature());
     }
 }

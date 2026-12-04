@@ -178,14 +178,14 @@ pub async fn create_test_node(
 pub fn create_dummy_transaction() -> Transaction {
     Transaction {
         sender: [1; 20],
-        public_key: [0; 32],
+        public_key: Vec::new(),
         to: Some([2; 20]),
         nonce: 0,
         value: 100,
         gas_limit: 21000,
         max_fee_per_gas: 1000,
         max_priority_fee_per_gas: 100,
-        signature: vec![0; 64],
+        signature: vec![0; common::crypto::SIGNATURE_LEN],
         payload: vec![],
         chain_id: Some(1),
     }

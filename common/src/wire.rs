@@ -34,8 +34,8 @@ mod tests {
         for i in 0..50u64 {
             let mut tx = Transaction::simple_transfer([1u8; 20], [2u8; 20], 1_000_000 + i, i, 1);
             tx.chain_id = Some(1337);
-            tx.public_key = [9u8; 32];
-            tx.signature = vec![0xab; 64];
+            tx.public_key = vec![9u8; crate::crypto::PUBLIC_KEY_LEN];
+            tx.signature = vec![0xab; crate::crypto::SIGNATURE_LEN];
             txs.push(tx);
         }
         Block::new(Header::new([3u8; 32], 7), txs)
@@ -56,6 +56,20 @@ mod tests {
         let json = serde_json::to_vec(&block).unwrap().len();
         let wire = encoded_len(&block);
         assert!(wire * 3 < json * 2, "wire {} vs json {}", wire, json);
+    }
+
+    /// Keys and signatures go out as MessagePack `bin` (one byte per
+    /// byte), not as arrays of integers (up to two bytes per byte).
+    #[test]
+    fn byte_fields_are_binary() {
+        let block = sample_block();
+        let tx_len = encoded_len(&block.extrinsics[0]);
+        let raw = crate::crypto::PUBLIC_KEY_LEN + crate::crypto::SIGNATURE_LEN;
+        assert!(
+            tx_len < raw + 400,
+            "a transaction encodes to {} bytes",
+            tx_len
+        );
     }
 
     #[test]
