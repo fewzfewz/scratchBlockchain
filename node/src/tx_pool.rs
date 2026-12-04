@@ -89,6 +89,12 @@ impl TxPool {
         self.mev.lock().remove_transactions(txs);
     }
 
+    /// A pending transaction by hash, for rebuilding compact blocks from
+    /// gossip (`network::compact`).
+    pub fn get(&self, hash: &[u8; 32]) -> Option<Transaction> {
+        self.mev.lock().get(hash)
+    }
+
     pub fn size(&self) -> usize {
         self.mev.lock().size() + self.aa.lock().pending_operations()
     }

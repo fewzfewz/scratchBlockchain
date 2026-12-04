@@ -74,12 +74,12 @@ Nebula's EVM support makes Ethereum tools and contracts usable as they are. But 
 
 | | **Nebula** | **Bitcoin** | **Ethereum L1** | **Solana** | **Cosmos Hub** |
 |---|---|---|---|---|---|
-| Measured TPS | **~150–175 transfers/s** sustained with ML-DSA-65 transactions (~5.4 KB each; 4 validators on one loaded laptop, `tools/loadgen`); ~380/s before the post-quantum change; not yet measured across a real network | ~5–7 | ~15–30 | ~1,000–4,000 user tx/s in practice | Tens (low demand) |
+| Measured TPS | **~200 transfers/s** sustained with ML-DSA-65 transactions and compact blocks (~5.4 KB each; 4 validators on one loaded laptop, `tools/loadgen`); ~380/s before the post-quantum change; not yet measured across a real network | ~5–7 | ~15–30 | ~1,000–4,000 user tx/s in practice | Tens (low demand) |
 | Theoretical ceiling | ~753 transfers per 4 MiB block (bytes now bind before gas) at a ~4.2 s real interval | — | ~200–300 transfers/s | Tens of thousands (claimed) | Config dependent |
 | Time to finality | ~3–8 s (one block plus vote rounds) | ~60 min | ~13 min | ~1–13 s | ~6 s |
 | State growth control | Old blocks pruned (keeps 10,000); flat state; orphaned trie nodes garbage-collected | Pruning optional | History expiry in progress | Ledger offloaded to archivers | Pruning config |
 
-On a local 4-validator cluster with post-quantum transactions: 200 tx/s offered → all included at 177 tx/s, p50 latency 5.8 s; 400 → saturated at 150–160 tx/s, with the mempool refusing the excess rather than the chain stalling. Post-quantum signatures cost about half the throughput, because each transfer is 27 times larger. (Before the change: 400 → 377 tx/s, saturating at 380.) Results in `tools/loadgen/README.md`. Expect lower numbers across real network distances.
+On a local 4-validator cluster with post-quantum transactions: 200 tx/s offered → all included at 177 tx/s, p50 latency 5.8 s; 400 → saturated at about 206 tx/s with compact blocks (steady 3.9 s blocks), with the mempool refusing the excess rather than the chain stalling. Post-quantum signatures cost about half the throughput, because each transfer is 27 times larger. (Before the change: 400 → 377 tx/s, saturating at 380.) Results in `tools/loadgen/README.md`. Expect lower numbers across real network distances.
 
 ---
 

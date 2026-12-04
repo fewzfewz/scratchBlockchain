@@ -27,6 +27,7 @@
    Copy the deployed `Bridge` address into `ETH_BRIDGE_ADDRESS` on Render and `VITE_BRIDGE_ADDRESS` on Vercel.
 4. **Relayer Secrets**:
    - `nebula-relayer-1` / `nebula-relayer-2`: set `ETH_RPC_URL`, `ETH_BRIDGE_ADDRESS`, and `RELAYER_KEY` (the genesis `bridge.relayers` entries are the ML-DSA-65 public keys of these seeds; `node key-info --key <file>` prints them).
+   - The genesis has **three** relayers with a **2-of-3** threshold. Relayers 2 and 3 are the two `RELAYER_KEY`s above. Relayer 1 is the dev funding key (`NODE_API_DEV_FUNDING_KEY`, the faucet). It runs no relayer worker, so mints need both workers online. Before mainnet, give relayer 1 its own key and run a third worker; one key should not be both faucet and bridge signer.
    - `nebula-eth-unlock-relayer`: set `ETH_RPC_URL`, `ETH_BRIDGE_ADDRESS`, and `RELAYER_PRIVATE_KEYS` (comma-separated Ethereum keys matching `BRIDGE_RELAYERS`).
 
 ## 2. Monitoring

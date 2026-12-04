@@ -856,38 +856,8 @@ impl BlockProducer {
 /// lists share a root (duplicating the last leaf lets `[a, b, c]` and
 /// `[a, b, c, c]` collide).
 pub fn compute_extrinsics_root(transactions: &[Transaction]) -> [u8; 32] {
-    use sha2::{Digest, Sha256};
-
-    let mut level: Vec<[u8; 32]> = transactions
-        .iter()
-        .map(|tx| {
-            let mut h = Sha256::new();
-            h.update([0u8]);
-            h.update(tx.hash());
-            h.finalize().into()
-        })
-        .collect();
-    while level.len() > 1 {
-        level = level
-            .chunks(2)
-            .map(|pair| match pair {
-                [a, b] => {
-                    let mut h = Sha256::new();
-                    h.update([1u8]);
-                    h.update(a);
-                    h.update(b);
-                    h.finalize().into()
-                }
-                [a] => *a,
-                _ => unreachable!(),
-            })
-            .collect();
-    }
-    let mut h = Sha256::new();
-    h.update(b"NEBULA_TXROOT_V1");
-    h.update((transactions.len() as u64).to_le_bytes());
-    h.update(level.first().copied().unwrap_or([0u8; 32]));
-    h.finalize().into()
+    let hashes: Vec<[u8; 32]> = transactions.iter().map(|tx| tx.hash()).collect();
+    common::types::extrinsics_root_of_hashes(&hashes)
 }
 
 /// Everything a validator checks about a proposed block before voting for it,

@@ -336,6 +336,11 @@ impl Mempool {
 
     /// Select up to `limit` transactions for a block, without removing
     /// them, as if the block's base fee were 0. See [`Self::get_transactions_at`].
+    /// The pending transaction with this hash (`Transaction::hash`).
+    pub fn get(&self, hash: &TxHash) -> Option<Transaction> {
+        self.pool.lock().by_hash.get(hash).map(|e| e.tx.clone())
+    }
+
     pub fn get_transactions(&self, limit: usize) -> Vec<Transaction> {
         self.get_transactions_at(limit, 0)
     }
@@ -557,6 +562,11 @@ impl MevMempool {
     /// Pending transaction count (regular pool only).
     pub fn size(&self) -> usize {
         self.regular.size()
+    }
+
+    /// A pending regular transaction by hash (to rebuild compact blocks).
+    pub fn get(&self, hash: &[u8; 32]) -> Option<Transaction> {
+        self.regular.get(hash)
     }
 
     /// Snapshot of regular mempool transactions (for RPC listing).

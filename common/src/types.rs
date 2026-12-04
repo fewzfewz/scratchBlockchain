@@ -331,6 +331,43 @@ impl Transaction {
     }
 }
 
+/// The block's `extrinsics_root` from its transactions' hashes
+/// (`Transaction::hash`), in block order: a binary Merkle tree with domain-
+/// separated leaves and nodes, bound to the count. Compact blocks are
+/// checked against it before their transactions are fetched.
+pub fn extrinsics_root_of_hashes(hashes: &[Hash]) -> Hash {
+    let mut level: Vec<[u8; 32]> = hashes
+        .iter()
+        .map(|hash| {
+            let mut h = Sha256::new();
+            h.update([0u8]);
+            h.update(hash);
+            h.finalize().into()
+        })
+        .collect();
+    while level.len() > 1 {
+        level = level
+            .chunks(2)
+            .map(|pair| match pair {
+                [a, b] => {
+                    let mut h = Sha256::new();
+                    h.update([1u8]);
+                    h.update(a);
+                    h.update(b);
+                    h.finalize().into()
+                }
+                [a] => *a,
+                _ => unreachable!(),
+            })
+            .collect();
+    }
+    let mut h = Sha256::new();
+    h.update(b"NEBULA_TXROOT_V1");
+    h.update((hashes.len() as u64).to_le_bytes());
+    h.update(level.first().copied().unwrap_or([0u8; 32]));
+    h.finalize().into()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Block {
     pub header: Header,

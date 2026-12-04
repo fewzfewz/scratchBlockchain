@@ -823,6 +823,15 @@ impl Node {
 
         // Spawn network task
         tokio::spawn(network.run());
+        // Compact blocks from gossip are rebuilt from our mempool.
+        {
+            let pool = tx_pool.clone();
+            network_cmd_sender
+                .send(NetworkCommand::SetTxLookup(network::TxLookupHandle(
+                    Arc::new(move |hash: &[u8; 32]| pool.get(hash)),
+                )))
+                .await?;
+        }
 
         // ================================================================
         // 14. Initialize Circuit Breaker

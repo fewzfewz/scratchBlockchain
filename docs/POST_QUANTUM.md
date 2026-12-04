@@ -158,17 +158,19 @@ settings:
 
 | Setting | Value | Why |
 |---|---|---|
-| `MAX_BLOCK_BYTES` | **4 MiB** (was 1 MiB) | About 750 transfers per block. Proposals at 8 MiB arrived too late for the round and doubled the block interval. |
-| Gossip `max_transmit_size` | 2 × `MAX_BLOCK_BYTES` | A proposal carries a whole block. |
+| `MAX_BLOCK_BYTES` | **4 MiB** (was 1 MiB) | About 750 transfers per block. With compact blocks, 8 MiB reached 224 tx/s at 400 offered, but intervals swung up to 14 s and the cluster broke down at 600 offered on the test laptop. Retry on real hardware. |
+| **Compact blocks** | Proposals and finalized blocks are gossiped as header + transaction hashes (`network/src/compact.rs`) | Transactions are already gossiped once. A 4 MiB proposal becomes about 30 KB. Receivers rebuild it from their mempool and a 48 MiB cache of recent transactions, and fetch anything missing from the relaying peer (`/nebula/txs/1.0.0`) before accepting and forwarding it. |
+| Gossip `max_transmit_size` | 2 × `MAX_BLOCK_BYTES` | Headroom only, now that blocks are gossiped compact. |
 | Yamux receive window | 2 × `MAX_BLOCK_BYTES` | Under the default 256 KiB window, each block needed dozens of window-update round trips, and votes queued behind them. |
 | Base fee | Follows **gas or bytes**, whichever is fuller | Blocks fill up by bytes at about 53% of the gas limit. On gas alone the base fee kept falling while every block was full. Now it rises about 12% per full block. |
 | BFT safety state | Block files written once, plus a 250-byte state file per vote | Every vote fsynced the locked block as JSON (29 MB per write with ML-DSA blocks). That saturated the disk and stalled consensus. |
-| Committed-block gossip | Only the proposer publishes | The other validators already have the block from the proposal. |
+| Committed-block gossip | Only the proposer publishes, compact | The other validators already have the block from the proposal. |
 | Network → node channel | 4,096 events, 1,024 kept free for consensus | A burst of transactions can no longer push out votes. |
 
-**Measured throughput:** about 175 transfers per second, with every
-transaction included at 200 tx/s offered (p50 latency 5.8 s, mean block
-interval 4.2 s). This is limited by block bytes. The test ran on a single
+**Measured throughput:** with compact blocks, about 206 transfers per
+second at saturation (400 tx/s offered), with a steady 3.9 s block interval,
+and every transaction included at 200 tx/s offered (187 tx/s). Without
+compact blocks it was 150–175 tx/s with 4–5.5 s intervals. This is limited by block bytes. The test ran on a single
 loaded laptop (97% full disk, heavy swap), so expect more headroom on
 dedicated hardware. With Ed25519 the same setup reached about 380/s, limited
 by gas. See `tools/loadgen/README.md`.

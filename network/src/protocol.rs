@@ -139,7 +139,7 @@ impl Codec for BlockExchangeCodec {
 /// Largest block-sync request/response accepted (a full batch of blocks).
 pub const MAX_MESSAGE_BYTES: usize = 32 * 1024 * 1024;
 
-async fn read_length_prefixed<T>(io: &mut T) -> io::Result<Vec<u8>>
+pub(crate) async fn read_length_prefixed<T>(io: &mut T) -> io::Result<Vec<u8>>
 where
     T: AsyncRead + Unpin,
 {
@@ -156,7 +156,7 @@ where
     Ok(buf)
 }
 
-async fn write_length_prefixed<T>(io: &mut T, data: &[u8]) -> io::Result<()>
+pub(crate) async fn write_length_prefixed<T>(io: &mut T, data: &[u8]) -> io::Result<()>
 where
     T: AsyncWrite + Unpin,
 {

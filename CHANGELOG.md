@@ -5,6 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+### Compact blocks (Dec 2026)
+- Proposals and finalized blocks are gossiped as header + transaction hashes (about 30 KB instead of 4 MB). Receivers rebuild them from their mempool and a recent-transaction cache, and fetch missing transactions from the relaying peer (`/nebula/txs/1.0.0`) before forwarding. Gossip topics are now `/blockchain/consensus/2.0.0` and `/blockchain/blocks/2.0.0`, so all nodes must upgrade together.
+- Measured: 206 tx/s at saturation (was 150–162) with steady 3.9 s blocks.
+- Bridge genesis: restored the third relayer (the dev funding key), 2-of-3.
+
 ### Post-quantum cryptography (Dec 2026) — STORAGE_FORMAT 6, network reset
 - **Signatures:** ML-DSA-65 (FIPS 204) replaces Ed25519 for transactions, votes, proposals, headers, evidence, bridge mint attestations and the remote signer. Keys are 32-byte seeds; all addresses change. `NEBULA_TX_V3`, `NEBULA_HEADER_V4`.
 - **Proposer randomness:** a hash-chain reveal (SHA-256) replaces the Ed25519 ECVRF. Validators register `seed_commitment` and `seed_chain_length` (`node key-info`).

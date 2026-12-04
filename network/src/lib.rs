@@ -28,6 +28,7 @@
 //! ```
 
 mod behaviour;
+pub mod compact;
 pub mod ip_limits;
 pub mod node_key;
 pub mod peer_store;
@@ -46,6 +47,10 @@ pub mod validate;
 use behaviour::NodeBehaviour;
 use common::consensus_types::ConsensusMessage;
 use common::types::{Block, Transaction};
+use compact::{
+    CompactBlock, CompactBlockMessage, CompactProposal, ConsensusGossip, Partial, TxCache,
+    TxFetchProtocol, TxFetchRequest, TxFetchResponse, TxLookup,
+};
 use futures::StreamExt;
 use libp2p::{
     connection_limits,
@@ -79,11 +84,11 @@ const TRANSACTION_TOPIC: &str = "/blockchain/tx/1.0.0";
 
 /// Topic for broadcasting new blocks
 /// Format: /blockchain/blocks/{version}
-const BLOCK_TOPIC: &str = "/blockchain/blocks/1.0.0";
+const BLOCK_TOPIC: &str = "/blockchain/blocks/2.0.0";
 
 /// Topic for broadcasting consensus messages (votes, proposals)
 /// Format: /blockchain/consensus/{version}
-const CONSENSUS_TOPIC: &str = "/blockchain/consensus/1.0.0";
+const CONSENSUS_TOPIC: &str = "/blockchain/consensus/2.0.0";
 
 // ============================================================================
 // Message Types (Serializable for wire transmission)
@@ -204,6 +209,19 @@ pub enum NetworkCommand {
     /// (`Header::schedule_seed`), for checking the proposer of proposals
     /// built on that tip.
     SetChainTip { hash: [u8; 32], seed: [u8; 32] },
+
+    /// Where compact blocks find transactions (the node's mempool).
+    SetTxLookup(TxLookupHandle),
+}
+
+/// `TxLookup` for `NetworkCommand` (which derives `Debug`).
+#[derive(Clone)]
+pub struct TxLookupHandle(pub TxLookup);
+
+impl std::fmt::Debug for TxLookupHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TxLookupHandle")
+    }
 }
 
 // ============================================================================
@@ -290,7 +308,39 @@ pub struct NetworkService {
     /// inbound connection was charged to.
     ip_limits: ip_limits::IpLimits,
     inbound_ips: HashMap<ConnectionId, IpAddr>,
+
+    /// Recently seen transactions, for rebuilding and serving compact blocks.
+    tx_cache: TxCache,
+    /// The node's mempool, from `SetTxLookup`.
+    tx_lookup: Option<TxLookup>,
+    /// Compact blocks waiting for fetched transactions, by fetch request.
+    /// Their gossip validation is reported when they complete.
+    rebuilding: HashMap<request_response::RequestId, Rebuild>,
 }
+
+/// A compact block (or proposal) whose missing transactions are being
+/// fetched.
+struct Rebuild {
+    message_id: gossipsub::MessageId,
+    /// The peer that relayed it (its validation is reported against it).
+    source: PeerId,
+    kind: RebuildKind,
+    partial: Partial,
+    /// Peers asked so far.
+    asked: Vec<PeerId>,
+}
+
+enum RebuildKind {
+    Proposal(CompactProposal),
+    Block(CompactBlock),
+}
+
+/// Compact blocks being rebuilt at once; past this, new ones are ignored.
+const MAX_REBUILDS: usize = 16;
+/// Peers asked for a compact block's missing transactions before giving up.
+const MAX_FETCH_PEERS: usize = 3;
+/// Recently seen transactions kept for compact blocks (encoded bytes).
+const TX_CACHE_BYTES: usize = 48 * 1024 * 1024;
 
 /// Kademlia protocol of this network (not the public IPFS DHT's).
 const KAD_PROTOCOL: &str = "/nebula/kad/1.0.0";
@@ -426,6 +476,13 @@ impl NetworkService {
             request_response_config,
         );
 
+        let mut tx_fetch_config = request_response::Config::default();
+        tx_fetch_config.set_request_timeout(Duration::from_secs(5));
+        let tx_fetch = request_response::Behaviour::new(
+            iter::once((TxFetchProtocol(), ProtocolSupport::Full)),
+            tx_fetch_config,
+        );
+
         // ====================================================================
         // Connection Limits - For DoS protection
         // ====================================================================
@@ -443,6 +500,7 @@ impl NetworkService {
             gossipsub,
             kademlia,
             request_response,
+            tx_fetch,
             connection_limits: connection_limits::Behaviour::new(connection_limits_config),
             ping: libp2p::ping::Behaviour::default(),
         };
@@ -505,6 +563,9 @@ impl NetworkService {
             chain_tip: None,
             ip_limits: ip_limits::IpLimits::default(),
             inbound_ips: HashMap::new(),
+            tx_cache: TxCache::new(TX_CACHE_BYTES),
+            tx_lookup: None,
+            rebuilding: HashMap::new(),
         };
 
         // Attempt to connect to known peers immediately
@@ -650,15 +711,59 @@ impl NetworkService {
                 },
             )) => {
                 debug!("📨 Received message from {}: {}", source, message_id);
-                let acceptance = self.handle_gossipsub_message(message, source).await;
-                if let Err(e) = self
-                    .swarm
-                    .behaviour_mut()
-                    .gossipsub
-                    .report_message_validation_result(&message_id, &source, acceptance)
+                if let Some(acceptance) = self
+                    .handle_gossipsub_message(message, source, message_id.clone())
+                    .await
                 {
-                    debug!("Could not report validation result: {:?}", e);
+                    self.report(&message_id, &source, acceptance);
                 }
+            }
+
+            // ================================================================
+            // Transaction fetches for compact blocks
+            // ================================================================
+            SwarmEvent::Behaviour(behaviour::NodeBehaviourEvent::TxFetch(
+                request_response::Event::Message { peer, message },
+            )) => match message {
+                request_response::Message::Request {
+                    request, channel, ..
+                } => {
+                    if self.reputation.is_banned(&peer) {
+                        drop(channel);
+                        return;
+                    }
+                    let txs: Vec<Transaction> = request
+                        .hashes
+                        .iter()
+                        .filter_map(|h| self.find_tx(h))
+                        .collect();
+                    debug!(
+                        "📤 Serving {} of {} transactions to {}",
+                        txs.len(),
+                        request.hashes.len(),
+                        peer
+                    );
+                    let _ = self
+                        .swarm
+                        .behaviour_mut()
+                        .tx_fetch
+                        .send_response(channel, TxFetchResponse { txs });
+                }
+                request_response::Message::Response {
+                    request_id,
+                    response,
+                } => self.on_fetched(request_id, response.txs),
+            },
+            SwarmEvent::Behaviour(behaviour::NodeBehaviourEvent::TxFetch(
+                request_response::Event::OutboundFailure {
+                    request_id,
+                    peer,
+                    error,
+                    ..
+                },
+            )) => {
+                debug!("Transaction fetch from {} failed: {:?}", peer, error);
+                self.on_fetched(request_id, Vec::new());
             }
 
             // ================================================================
@@ -842,12 +947,16 @@ impl NetworkService {
     /// `Ignore` for messages we drop without blaming the sender (rate limits),
     /// `Accept` otherwise. Checks here are stateless; the node applies the
     /// stateful ones (nonces, validator set, rounds) itself.
+    ///
+    /// `None`: the message is a compact block whose transactions are being
+    /// fetched; its result is reported when the fetch completes.
     async fn handle_gossipsub_message(
         &mut self,
         message: gossipsub::Message,
         source: PeerId,
-    ) -> gossipsub::MessageAcceptance {
-        use gossipsub::MessageAcceptance::{Accept, Ignore, Reject};
+        message_id: gossipsub::MessageId,
+    ) -> Option<gossipsub::MessageAcceptance> {
+        use gossipsub::MessageAcceptance::{Ignore, Reject};
         let topic = message.topic.as_str();
 
         // Consensus messages are signed by validators and verified on their
@@ -855,7 +964,7 @@ impl NetworkService {
         // a ban on the relay must not cut a validator off from consensus.
         if topic != CONSENSUS_TOPIC && self.reputation.is_banned(&source) {
             debug!("🚫 Ignoring message from banned peer: {}", source);
-            return Ignore;
+            return Some(Ignore);
         }
 
         self.bytes_rx += message.data.len() as u64;
@@ -871,7 +980,7 @@ impl NetworkService {
                             "⏱️ Rate limit exceeded for transaction from {}: {}",
                             source, e
                         );
-                        return Ignore;
+                        return Some(Ignore);
                     }
                 }
 
@@ -880,41 +989,43 @@ impl NetworkService {
                     Err(e) => {
                         warn!("Failed to deserialize transaction: {}", e);
                         self.penalize(source, 10);
-                        return Reject;
+                        return Some(Reject);
                     }
                 };
                 if let Err(e) = validate::transaction(&tx) {
                     warn!("Rejecting gossiped transaction from {}: {}", source, e);
                     self.penalize(source, 20);
-                    return Reject;
+                    return Some(Reject);
                 }
                 debug!("💰 Received transaction from {}", source);
                 self.reward(source);
+                self.tx_cache.insert(tx.clone());
                 self.emit(NetworkEvent::TransactionReceived(tx));
-                Accept
+                Some(gossipsub::MessageAcceptance::Accept)
             }
 
-            BLOCK_TOPIC => match common::wire::decode::<BlockMessage>(&message.data) {
-                Ok(block_msg) => {
-                    if let Err(e) = validate::block(&block_msg.block) {
+            BLOCK_TOPIC => match common::wire::decode::<CompactBlockMessage>(&message.data) {
+                Ok(msg) => {
+                    if !msg.block.hashes_match_header() {
+                        warn!(
+                            "Rejecting compact block from {}: hashes do not match its header",
+                            source
+                        );
+                        self.penalize(source, 20);
+                        return Some(Reject);
+                    }
+                    // The commit certificate needs no transactions.
+                    if let Err(e) = validate::block(&msg.block.shell()) {
                         warn!("Rejecting gossiped block from {}: {}", source, e);
                         self.penalize(source, 20);
-                        return Reject;
+                        return Some(Reject);
                     }
-                    info!(
-                        "📦 Received block from {} at height {}",
-                        source, block_msg.block.header.slot
-                    );
-                    self.emit(NetworkEvent::BlockReceived {
-                        block: block_msg.block,
-                        source,
-                    });
-                    Accept
+                    self.start_rebuild(message_id, source, RebuildKind::Block(msg.block))
                 }
                 Err(e) => {
                     warn!("Failed to deserialize block: {}", e);
                     self.penalize(source, 10);
-                    Reject
+                    Some(Reject)
                 }
             },
 
@@ -928,75 +1039,254 @@ impl NetworkService {
                             "⏱️ Rate limit exceeded for consensus message from {}: {}",
                             source, e
                         );
-                        return Ignore;
+                        return Some(Ignore);
                     }
                 }
 
-                match common::wire::decode::<ConsensusMessage>(&message.data) {
-                    Ok(msg) => {
-                        // Cheap check first: a key outside the validator set
-                        // is worthless to consensus and must not be amplified,
-                        // and dropping it here spares the signature check.
-                        // The relay may be honest (set changes race), so it is
-                        // not penalized.
-                        if !self.signed_by_validator(&msg) {
-                            debug!("Dropping consensus message from a non-validator key");
-                            return Reject;
+                match common::wire::decode::<ConsensusGossip>(&message.data) {
+                    Ok(ConsensusGossip::Vote(vote)) => {
+                        let msg = ConsensusMessage::Vote(vote);
+                        if let Err(verdict) = self.check_consensus(&msg, source) {
+                            return Some(verdict);
                         }
-                        if let ConsensusMessage::Proposal(proposal) = &msg {
-                            if !self.is_scheduled_proposer(proposal) {
-                                // Could be an honest race with a validator-set
-                                // change: not forwarded, but the relay is not
-                                // blamed (Ignore, not Reject).
-                                debug!(
-                                    "Dropping proposal for {}/{} from a validator that is not its proposer",
-                                    proposal.height, proposal.round
-                                );
-                                return Ignore;
-                            }
-                        }
-                        if let Err(e) = validate::consensus_message(&msg) {
-                            warn!("Rejecting consensus message from {}: {}", source, e);
-                            self.penalize(source, 20);
-                            return Reject;
-                        }
-                        // Budget per signing validator, charged only now that
-                        // the signature is verified (a forged message cannot
-                        // spend a real validator's budget). Over budget: the
-                        // validator is spamming; ignore without blaming the
-                        // relay.
-                        let signer = match &msg {
-                            ConsensusMessage::Vote(vote) => &vote.voter,
-                            ConsensusMessage::Proposal(proposal) => &proposal.proposer,
-                        };
-                        if !self.signer_limiter.check(signer) {
-                            debug!(
-                                "⏱️ Validator {} over its consensus message budget",
-                                signer
-                                    .iter()
-                                    .take(8)
-                                    .map(|b| format!("{:02x}", b))
-                                    .collect::<String>()
-                            );
-                            return Ignore;
-                        }
-                        debug!("🗳️ Received consensus message from {}", source);
+                        debug!("🗳️ Received vote from {}", source);
                         self.emit(NetworkEvent::ConsensusMessageReceived(msg));
-                        Accept
+                        Some(gossipsub::MessageAcceptance::Accept)
+                    }
+                    Ok(ConsensusGossip::Proposal(compact)) => {
+                        if !compact.block.hashes_match_header() {
+                            warn!("Rejecting compact proposal from {}: hashes do not match its header", source);
+                            self.penalize(source, 20);
+                            return Some(Reject);
+                        }
+                        // Signature, proposer and schedule checks need only
+                        // the header (the signature covers its hash).
+                        let shell =
+                            ConsensusMessage::Proposal(compact.with_block(compact.block.shell()));
+                        if let Err(verdict) = self.check_consensus(&shell, source) {
+                            return Some(verdict);
+                        }
+                        self.start_rebuild(message_id, source, RebuildKind::Proposal(*compact))
                     }
                     Err(e) => {
                         warn!("Failed to deserialize consensus message: {}", e);
                         self.penalize(source, 10);
-                        Reject
+                        Some(Reject)
                     }
                 }
             }
 
             _ => {
                 debug!("Unknown topic: {}", topic);
-                Reject
+                Some(Reject)
             }
         }
+    }
+
+    fn report(
+        &mut self,
+        message_id: &gossipsub::MessageId,
+        source: &PeerId,
+        acceptance: gossipsub::MessageAcceptance,
+    ) {
+        if let Err(e) = self
+            .swarm
+            .behaviour_mut()
+            .gossipsub
+            .report_message_validation_result(message_id, source, acceptance)
+        {
+            debug!("Could not report validation result: {:?}", e);
+        }
+    }
+
+    /// Stateless checks of a consensus message (for a proposal, its header
+    /// is enough). `Err` holds the verdict for gossipsub.
+    fn check_consensus(
+        &mut self,
+        msg: &ConsensusMessage,
+        source: PeerId,
+    ) -> Result<(), gossipsub::MessageAcceptance> {
+        use gossipsub::MessageAcceptance::{Ignore, Reject};
+        // Cheap check first: a key outside the validator set is worthless
+        // to consensus and must not be amplified, and dropping it here
+        // spares the signature check. The relay may be honest (set changes
+        // race), so it is not penalized.
+        if !self.signed_by_validator(msg) {
+            debug!("Dropping consensus message from a non-validator key");
+            return Err(Reject);
+        }
+        if let ConsensusMessage::Proposal(proposal) = msg {
+            if !self.is_scheduled_proposer(proposal) {
+                // Could be an honest race with a validator-set change: not
+                // forwarded, but the relay is not blamed.
+                debug!(
+                    "Dropping proposal for {}/{} from a validator that is not its proposer",
+                    proposal.height, proposal.round
+                );
+                return Err(Ignore);
+            }
+        }
+        if let Err(e) = validate::consensus_message(msg) {
+            warn!("Rejecting consensus message from {}: {}", source, e);
+            self.penalize(source, 20);
+            return Err(Reject);
+        }
+        // Budget per signing validator, charged only now that the signature
+        // is verified (a forged message cannot spend a real validator's
+        // budget). Over budget: the validator is spamming; ignore without
+        // blaming the relay.
+        let signer = match msg {
+            ConsensusMessage::Vote(vote) => &vote.voter,
+            ConsensusMessage::Proposal(proposal) => &proposal.proposer,
+        };
+        if !self.signer_limiter.check(signer) {
+            debug!(
+                "⏱️ Validator {} over its consensus message budget",
+                signer
+                    .iter()
+                    .take(8)
+                    .map(|b| format!("{:02x}", b))
+                    .collect::<String>()
+            );
+            return Err(Ignore);
+        }
+        Ok(())
+    }
+
+    /// A transaction we can give out: recently seen, or in the mempool.
+    fn find_tx(&self, hash: &[u8; 32]) -> Option<Transaction> {
+        self.tx_cache
+            .get(hash)
+            .or_else(|| self.tx_lookup.as_ref().and_then(|lookup| lookup(hash)))
+    }
+
+    /// Fill in a compact block's transactions; fetch what is missing from
+    /// `source`. `None` while the fetch is in flight.
+    fn start_rebuild(
+        &mut self,
+        message_id: gossipsub::MessageId,
+        source: PeerId,
+        kind: RebuildKind,
+    ) -> Option<gossipsub::MessageAcceptance> {
+        let hashes = match &kind {
+            RebuildKind::Proposal(p) => &p.block.tx_hashes,
+            RebuildKind::Block(b) => &b.tx_hashes,
+        };
+        let partial = Partial::new(hashes, |h| self.find_tx(h));
+        let missing = partial.missing();
+        if missing.is_empty() {
+            return Some(self.finish_rebuild(kind, partial, source));
+        }
+        if self.rebuilding.len() >= MAX_REBUILDS {
+            debug!("Too many compact blocks being rebuilt; ignoring one");
+            return Some(gossipsub::MessageAcceptance::Ignore);
+        }
+        debug!(
+            "🧩 Compact block: fetching {} of {} transactions from {}",
+            missing.len(),
+            partial.hashes.len(),
+            source
+        );
+        let request_id = self
+            .swarm
+            .behaviour_mut()
+            .tx_fetch
+            .send_request(&source, TxFetchRequest { hashes: missing });
+        self.rebuilding.insert(
+            request_id,
+            Rebuild {
+                message_id,
+                source,
+                kind,
+                partial,
+                asked: vec![source],
+            },
+        );
+        None
+    }
+
+    /// Transactions fetched for a compact block (empty on failure). Finish
+    /// it, ask another peer, or give up.
+    fn on_fetched(&mut self, request_id: request_response::RequestId, txs: Vec<Transaction>) {
+        let Some(mut rebuild) = self.rebuilding.remove(&request_id) else {
+            return;
+        };
+        rebuild.partial.fill(txs);
+        let missing = rebuild.partial.missing();
+        if missing.is_empty() {
+            let acceptance = self.finish_rebuild(rebuild.kind, rebuild.partial, rebuild.source);
+            self.report(&rebuild.message_id, &rebuild.source, acceptance);
+            return;
+        }
+        // Any peer that forwarded the block has its transactions; try
+        // another connected one.
+        let next = self
+            .swarm
+            .connected_peers()
+            .find(|p| !rebuild.asked.contains(p))
+            .copied();
+        match next {
+            Some(peer) if rebuild.asked.len() < MAX_FETCH_PEERS => {
+                let request_id = self
+                    .swarm
+                    .behaviour_mut()
+                    .tx_fetch
+                    .send_request(&peer, TxFetchRequest { hashes: missing });
+                rebuild.asked.push(peer);
+                self.rebuilding.insert(request_id, rebuild);
+            }
+            _ => {
+                warn!(
+                    "Could not rebuild a compact block: {} transactions missing",
+                    missing.len()
+                );
+                self.report(
+                    &rebuild.message_id,
+                    &rebuild.source,
+                    gossipsub::MessageAcceptance::Ignore,
+                );
+            }
+        }
+    }
+
+    /// A compact block with every transaction: check them and hand the full
+    /// block (or proposal) to the node.
+    fn finish_rebuild(
+        &mut self,
+        kind: RebuildKind,
+        partial: Partial,
+        source: PeerId,
+    ) -> gossipsub::MessageAcceptance {
+        use gossipsub::MessageAcceptance::{Accept, Ignore, Reject};
+        let Some(txs) = partial.complete() else {
+            return Ignore;
+        };
+        if let Err(e) = txs.iter().try_for_each(validate::transaction) {
+            warn!("Rejecting compact block from {}: {}", source, e);
+            self.penalize(source, 20);
+            return Reject;
+        }
+        for tx in &txs {
+            self.tx_cache.insert(tx.clone());
+        }
+        match kind {
+            RebuildKind::Proposal(compact) => {
+                let block = compact.block.clone().into_block(txs);
+                debug!("🗳️ Received proposal from {}", source);
+                self.emit(NetworkEvent::ConsensusMessageReceived(
+                    ConsensusMessage::Proposal(compact.with_block(block)),
+                ));
+            }
+            RebuildKind::Block(compact) => {
+                let block = compact.into_block(txs);
+                info!(
+                    "📦 Received block from {} at height {}",
+                    source, block.header.slot
+                );
+                self.emit(NetworkEvent::BlockReceived { block, source });
+            }
+        }
+        Accept
     }
 
     /// Whether a consensus message is signed by a known validator. Before the
@@ -1104,6 +1394,10 @@ impl NetworkService {
                 self.chain_tip = Some((hash, seed));
             }
 
+            NetworkCommand::SetTxLookup(TxLookupHandle(lookup)) => {
+                self.tx_lookup = Some(lookup);
+            }
+
             NetworkCommand::SetValidatorSet(validators) => {
                 self.validator_keys = validators.into_iter().collect();
             }
@@ -1126,6 +1420,7 @@ impl NetworkService {
 
     /// Broadcast a transaction to all peers via gossipsub
     fn broadcast_transaction(&mut self, tx: Transaction) {
+        self.tx_cache.insert(tx.clone());
         let msg = TransactionMessage { transaction: tx };
         let topic = IdentTopic::new(TRANSACTION_TOPIC);
 
@@ -1146,7 +1441,13 @@ impl NetworkService {
 
     /// Broadcast a block to all peers via gossipsub
     fn broadcast_block(&mut self, block: Block) {
-        let msg = BlockMessage { block };
+        // Peers fetch any transaction they lack from us.
+        for tx in &block.extrinsics {
+            self.tx_cache.insert(tx.clone());
+        }
+        let msg = CompactBlockMessage {
+            block: CompactBlock::from_block(&block),
+        };
         let topic = IdentTopic::new(BLOCK_TOPIC);
 
         match common::wire::encode(&msg) {
@@ -1167,6 +1468,15 @@ impl NetworkService {
     /// Broadcast a consensus message to all peers via gossipsub
     fn broadcast_consensus_message(&mut self, msg: ConsensusMessage) {
         let topic = IdentTopic::new(CONSENSUS_TOPIC);
+        let msg = match msg {
+            ConsensusMessage::Vote(vote) => ConsensusGossip::Vote(vote),
+            ConsensusMessage::Proposal(proposal) => {
+                for tx in &proposal.block.extrinsics {
+                    self.tx_cache.insert(tx.clone());
+                }
+                ConsensusGossip::Proposal(Box::new(CompactProposal::from_proposal(&proposal)))
+            }
+        };
 
         match common::wire::encode(&msg) {
             Ok(data) => {

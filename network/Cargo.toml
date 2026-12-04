@@ -15,6 +15,7 @@ tracing = "0.1"
 async-trait = "0.1"
 unsigned-varint = "0.8"
 sha2 = "0.10"
+serde_bytes = "0.11"
 # Post-quantum transport security (pq_secure).
 ml-kem = "0.2.1"
 chacha20poly1305 = "0.10"

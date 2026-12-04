@@ -35,7 +35,16 @@ under memory and disk pressure (97% full disk, 3 GB of swap in use).
 | 200 tx/s | 177 tx/s (all 9,001) | 5.8 s | 10.4 s | 4.2 s | 692 / 753 | everything included |
 | 400 tx/s | 147–162 tx/s | 25 s | 40–48 s | 5.0–5.5 s | 753 / 753 | saturated; the full mempool refused about 2,000 |
 
-**Sustained capacity is about 150–175 transfers/s.** What changed to get
+**With compact blocks** (proposals and finalized blocks gossiped as header + transaction hashes):
+
+| Offered | Included | p50 latency | p95 latency | Mean block interval | Txs/block (mean / max) | Notes |
+|---|---|---|---|---|---|---|
+| 200 tx/s | 187 tx/s (all 9,001) | 9.2 s | 11.3 s | 4.0 s | 692 / 753 | everything included |
+| 400 tx/s | 206 tx/s | 21 s | 38 s | 3.9 s (max 4.5 s) | 753 / 753 | saturated by block bytes; 2–3 round timeouts per node in the whole run |
+
+With 8 MiB blocks (gas-bound at 1,428 per block): 400 offered → 224 tx/s with intervals up to 14 s; 600 offered → collapse (58 s intervals, RPC timeouts). So 4 MiB stays the default.
+
+**Sustained capacity is about 200 transfers/s.** What changed to get
 there (see [`docs/POST_QUANTUM.md`](../../docs/POST_QUANTUM.md)):
 - **BFT safety state:** the per-vote write was a 29 MB JSON fsync of the
   locked block. It is now 250 bytes, and blocks are written once. Before
