@@ -80,7 +80,7 @@ Receipts are keyed only by the transaction hash. `validate_block` does not rejec
   - Kademlia uses its own protocol, `/nebula/kad/1.0.0`, not the public IPFS DHT.
   - Votes signed by keys outside the validator set were already rejected (Phase A).
 - Done since: gossip relays a proposal only from the scheduled proposer of its (height, round), computed from the proposal's own parent and the stake table (`Ignore`, not `Reject`, so set-change races do not penalize relays). Consensus messages are rate-limited per validator key.
-- Still open: sentry-node documentation.
+- Sentry-node guide: `docs/SENTRY_NODES.md` (the Render deployment already has this shape).
 
 ### H4 — Block sync is served on the consensus event loop · `node/src/main.rs:1553`
 `handle_block_request` reads and JSON-decodes up to 16 MB of blocks synchronously inside the same `select!` loop that drives BFT timeouts. Inbound requests are not rate-limited. `start_height + limit - 1` underflows when `limit = 0`. A peer that spams requests makes the validator miss rounds.
@@ -220,7 +220,7 @@ New nodes replay from genesis, and sync trusts whatever chain carries valid cert
 - **Seed:** `select_proposer` now hashes the chain tip, i.e. the proposed block's `parent_hash`, with height and round (domain `NEBULA_PROPOSER_V2`). The schedule is known only one block ahead; before, every future proposer was public forever.
 - **Wiring:** the BFT engine tracks the tip. It advances on decide, and the node sets it at startup and after sync. Miss accounting (`record_turn`) uses the block's own `parent_hash`.
 - **Tests:** the multi-node simulations pass, plus `schedule_depends_on_parent_hash`.
-- **Remaining bias:** the previous proposer can grind its block hash to bias the next pick slightly. A VRF or threshold randomness beacon would remove this.
+- **VRF seed (done; STORAGE_FORMAT 4):** each header carries the proposer's ECVRF-EDWARDS25519-SHA512-TAI proof (RFC 9381, `common/src/vrf.rs`, on the validators' existing Ed25519 keys) over `seed_alpha(parent seed, slot)`, bound to the chain ID. The schedule of the next height is seeded by its output. A VRF has exactly one valid output per key and input, so the proposer can no longer grind the seed by varying its block. The proof is checked on proposals (`validate_block`) and on every applied block. The implementation matches all three RFC 9381 test vectors (Examples 16-18). Remaining bias is the unavoidable one: a proposer can withhold its block (losing it), letting the next round's proposer set the seed instead.
 
 **Medium status, block encoding (done; tests pass):**
 - **Stored blocks:** encoded as MessagePack (`storage::encode_block`/`decode_block`), the same encoding as the P2P wire, which already used it. They take about 38% less space than JSON.
@@ -235,13 +235,13 @@ New nodes replay from genesis, and sync trusts whatever chain carries valid cert
 - **Metrics:** added histograms `blockchain_block_apply_seconds`, `blockchain_block_produce_seconds` and `blockchain_block_commit_round` (rounds > 0 mean timeouts). `validator_stake_total` is now u128 and is no longer truncated. Still open: vote latency, rejection reasons by type, and tracing spans/OpenTelemetry.
 - **`common/src/merkle.rs`:** fixed rather than deleted (the legacy `StateStore` uses it). It now follows RFC 6962: leaf and node hashes are domain-separated, and an odd last node is promoted instead of duplicated (CVE-2012-2459). Proofs commit to `leaf_count`, and the verifier recomputes sibling sides itself. The unsound `MultiProof` was removed. Tests cover every size up to 17, duplicated-leaf collisions, and internal-node forgery.
 
-**Low status:** the yamux comment is fixed, the commented-out code in `crypto.rs` is gone, and the timeout poll is now 10 ms. `commission_rate` is now rounded to a whole percent, not truncated (`0.29` became 28), and a genesis rate outside [0, 1] is rejected; the file format is unchanged, so existing genesis files give the same state. `lockedTokens` was already fixed (`totalLocked` decrements on unlock). Still open: the dead field `validator_address`, and docs that overclaim.
+**Low status:** the yamux comment is fixed, the commented-out code in `crypto.rs` is gone, and the timeout poll is now 10 ms. `commission_rate` is now rounded to a whole percent, not truncated (`0.29` became 28), and a genesis rate outside [0, 1] is rejected; the file format is unchanged, so existing genesis files give the same state. `lockedTokens` was already fixed (`totalLocked` decrements on unlock). The dead `validator_address` field is removed. The README now states plainly what the chain is (EVM, no DA/rollups/ZK in the node, WASM removed, not audited), and the five feature documents that overclaimed carry an accuracy note at the top pointing here.
 
 **Bridge monitoring (done):** each relayer checks the backing on every poll: Nebula's `total_minted` must not exceed `Bridge.sol`'s `totalLocked(address(0))`, or it logs `BRIDGE UNDER-COLLATERALIZED` and stops attesting. With `RELAYER_METRICS_PORT` it serves Prometheus gauges for last successful poll, backlog age, both totals, and `bridge_backing_ok`. `monitoring/prometheus/alerts.yml` was rewritten: 9 of its 10 rules used metric names nothing exports. It now has node rules (stall, extra rounds, slow apply/produce, peers, mempool) and bridge rules (under-collateralized, relayer down/stuck, lock backlog).
 
-**Metrics (second batch):** `blockchain_proposal_validate_seconds`, `blockchain_block_interval_seconds` and `blockchain_proposals_rejected_total`. Still open: tracing spans / OpenTelemetry.
+**Metrics (second batch):** `blockchain_proposal_validate_seconds`, `blockchain_block_interval_seconds` and `blockchain_proposals_rejected_total`. Tracing spans on block production, proposal validation, block apply/execute and snapshots; `NODE_LOG_FORMAT=json` emits JSON lines with the span and its fields (height, txs). Still open: an OpenTelemetry (OTLP) exporter; deferred because its dependencies did not fit on the build machine's disk.
 
-**H4 note:** block-sync requests were already rate-limited per peer (`MessageType::BlockRequest`); the line above saying otherwise is stale.
+**H4 note:** block-sync requests were already rate-limited per peer (`MessageType::BlockRequest`); the line above saying otherwise is stale. Sync responses are now built from the stored block bytes without decoding and re-encoding them; the message is byte-identical to before, so old and new nodes interoperate.
 
 **Low**
 - `GenesisValidator.commission_rate: f64`. The doc comment says the transport is mplex, but it is yamux. 150 lines of commented-out code in `crypto.rs`. The timeout poll runs every 1 ms. `lockedTokens` is never decremented. `BlockProducer.validator_address` is dead code. The docs (`FEATURES*.md`, `CAPABILITIES.md`) claim more than the code delivers.

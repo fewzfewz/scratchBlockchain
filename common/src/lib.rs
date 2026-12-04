@@ -6,4 +6,5 @@ pub mod merkle;
 pub mod traits;
 pub mod types;
 pub mod validation;
+pub mod vrf;
 pub mod wire;

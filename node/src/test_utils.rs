@@ -145,8 +145,6 @@ pub async fn create_test_node(
     let evm = EvmExecutor::new();
     let chain_store = Arc::new(storage::ChainStore::new(Arc::new(storage::MemDb::new())));
     let executor = BlockExecutor::new(evm, chain_store);
-    let validator_addr: [u8; 20] =
-        <[u8; 20]>::try_from(&signing_key.public_key()[..20]).unwrap_or([0u8; 20]);
 
     let tx_pool = Arc::new(crate::tx_pool::TxPool::new(
         mempool::MempoolConfig::default(),
@@ -158,7 +156,6 @@ pub async fn create_test_node(
         bft_engine,
         executor,
         signing_key.clone(),
-        validator_addr,
         BlockProducerConfig::default(),
     );
 

@@ -212,11 +212,14 @@ impl Drop for SyncServeSlot {
     }
 }
 
+/// Stored blocks for a sync request, in wire encoding: storage and the wire
+/// use the same encoding, so they are sent as read (no decode/re-encode).
+/// The requester checks every block anyway.
 fn read_blocks_for_sync(
     chain_store: &ChainStore,
     start_height: u64,
     limit: u32,
-) -> Result<Vec<Block>, String> {
+) -> Result<Vec<Vec<u8>>, String> {
     let mut blocks = Vec::new();
     let tip = chain_store
         .get_latest_height()
@@ -239,9 +242,7 @@ fn read_blocks_for_sync(
         if bytes > network::protocol::MAX_MESSAGE_BYTES / 2 && !blocks.is_empty() {
             break;
         }
-        if let Ok(block) = storage::decode_block(&data) {
-            blocks.push(block);
-        }
+        blocks.push(data);
     }
     Ok(blocks)
 }
@@ -680,13 +681,14 @@ impl Node {
             bft_start_height,
             signing_key.clone(),
         );
-        // The proposer schedule is seeded by the tip this height builds on.
+        // The proposer schedule is seeded by the tip this height builds on
+        // (its VRF output).
         {
-            let tip_hash = match chain_store.get_block_by_height(chain_tip)? {
-                Some(data) => storage::decode_block(&data)?.hash(),
-                None => Block::genesis().hash(),
+            let tip_seed = match chain_store.get_block_by_height(chain_tip)? {
+                Some(data) => storage::decode_block(&data)?.header.schedule_seed(),
+                None => Block::genesis().header.schedule_seed(),
             };
-            engine.set_parent_hash(tip_hash);
+            engine.set_schedule_seed(tip_seed);
         }
         if let Some(saved) = load_bft_state(&bft_state_path)? {
             info!(
@@ -733,7 +735,6 @@ impl Node {
             bft_engine.clone(),
             producer_executor,
             signing_key.clone(),
-            public_key.clone().try_into().unwrap_or([0u8; 20]),
             block_producer_config,
         )));
         {
@@ -1415,6 +1416,11 @@ impl Node {
 
     /// Application-level validity of a proposed block for BFT height
     /// `height` (which finalizes slot `height - 1`) on top of our tip.
+    #[tracing::instrument(
+        name = "validate_proposal",
+        skip_all,
+        fields(height = block.header.slot, txs = block.extrinsics.len())
+    )]
     fn validate_proposed_block(
         &self,
         block: &Block,
@@ -1454,6 +1460,11 @@ impl Node {
 
     /// Verify and apply a block fetched by sync, which we know is a
     /// contiguous extension of our chain.
+    #[tracing::instrument(
+        name = "apply_block",
+        skip_all,
+        fields(height = block.header.slot, txs = block.extrinsics.len())
+    )]
     async fn apply_block(&mut self, block: &Block) -> Result<(), Box<dyn std::error::Error>> {
         let validators = self.get_validator_list().await?;
         // Finality: a synced block must carry +2/3 precommits from the
@@ -1509,6 +1520,7 @@ impl Node {
     /// 3. Compute the new state root and write everything (block, receipts,
     ///    state, trie, commitment, root) as one batch. On any error the stage
     ///    is discarded and the database is unchanged.
+    #[tracing::instrument(name = "execute_block", skip_all, fields(height = block.header.slot))]
     async fn apply_state_transition(
         &mut self,
         block: &Block,
@@ -1561,6 +1573,9 @@ impl Node {
                 format!("block {} is not signed by its proposer", block.header.slot).into(),
             );
         }
+        // The proposer's VRF proof seeds the next height's schedule.
+        let parent_seed = latest_block(&self.chain_store)?.header.schedule_seed();
+        block.header.verify_seed_proof(&parent_seed)?;
         let proposer = block.header.proposer.to_vec();
 
         let started = Instant::now();
@@ -1676,7 +1691,7 @@ impl Node {
                 &self.state_trie,
                 &certifying,
                 block.header.slot,
-                &block.header.parent_hash,
+                &parent.header.schedule_seed(),
                 &proposer,
             )
             .await
@@ -1768,6 +1783,7 @@ impl Node {
     /// state just committed. Runs between blocks, so the state is consistent;
     /// the file is written off the consensus loop. Failures are logged only:
     /// snapshots are a service to other nodes, not part of consensus.
+    #[tracing::instrument(name = "snapshot", skip(self))]
     async fn maybe_snapshot(&self, height: u64) {
         let interval = self.config.state_sync.snapshot_interval;
         if interval == 0 || height == 0 || !height.is_multiple_of(interval) {
@@ -1948,7 +1964,7 @@ impl Node {
             debug!("Sync: busy, sending {} an empty response", peer);
             let _ = network_cmd_sender.try_send(NetworkCommand::SendBlockResponse {
                 channel,
-                blocks: Vec::new(),
+                encoded: Vec::new(),
             });
             return Ok(());
         };
@@ -1976,7 +1992,10 @@ impl Node {
                 start_height
             );
             if let Err(e) = network_cmd_sender
-                .send(NetworkCommand::SendBlockResponse { channel, blocks })
+                .send(NetworkCommand::SendBlockResponse {
+                    channel,
+                    encoded: blocks,
+                })
                 .await
             {
                 warn!("Sync: cannot send block response to {}: {}", peer, e);
@@ -2170,10 +2189,10 @@ impl Node {
         // BFT height h finalizes block slot h-1, so a chain tip of `tip`
         // corresponds to resuming consensus at height tip+2.
         let bft_height = tip + 2;
-        let tip_hash = self.current_tip_hash()?;
+        let tip_seed = latest_block(&self.chain_store)?.header.schedule_seed();
         let events = {
             let mut engine = self.bft_engine.lock().await;
-            engine.set_parent_hash(tip_hash);
+            engine.set_schedule_seed(tip_seed);
             engine.reset_to_height(bft_height)
         };
         {
@@ -2224,6 +2243,13 @@ impl Node {
             .collect();
         self.network_cmd_sender
             .send(NetworkCommand::SetValidatorSet(keyed))
+            .await?;
+        let tip = latest_block(&self.chain_store)?;
+        self.network_cmd_sender
+            .send(NetworkCommand::SetChainTip {
+                hash: tip.hash(),
+                seed: tip.header.schedule_seed(),
+            })
             .await?;
         let mut engine = self.bft_engine.lock().await;
         let mut incoming: Vec<(Vec<u8>, u128)> = validators
@@ -2530,14 +2556,27 @@ async fn run_faucet() -> Result<(), Box<dyn std::error::Error>> {
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Initialize logging
     // RUST_LOG selects levels per target (e.g. `info,network=debug`).
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .with_target(true)
-        .with_thread_ids(true)
-        .init();
+    // NODE_LOG_FORMAT=json emits one JSON object per line with the current
+    // span and its fields (height, txs, round...), for log pipelines.
+    let filter = || {
+        tracing_subscriber::EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"))
+    };
+    if std::env::var("NODE_LOG_FORMAT").is_ok_and(|f| f.eq_ignore_ascii_case("json")) {
+        tracing_subscriber::fmt()
+            .json()
+            .with_current_span(true)
+            .with_span_list(true)
+            .with_env_filter(filter())
+            .with_target(true)
+            .init();
+    } else {
+        tracing_subscriber::fmt()
+            .with_env_filter(filter())
+            .with_target(true)
+            .with_thread_ids(true)
+            .init();
+    }
 
     let cli = Cli::parse();
 

@@ -602,10 +602,6 @@ pub struct BlockProducer {
     /// Current slot (block height) being produced
     current_slot: u64,
 
-    /// Validator's address (for block signing)
-    #[allow(dead_code)]
-    validator_address: [u8; 20],
-
     /// Block production configuration
     config: BlockProducerConfig,
 
@@ -621,7 +617,6 @@ impl BlockProducer {
         bft_engine: Arc<Mutex<BftEngine>>,
         block_executor: BlockExecutor,
         signing_key: SigningKey,
-        validator_address: [u8; 20],
         config: BlockProducerConfig,
     ) -> Self {
         Self {
@@ -630,7 +625,6 @@ impl BlockProducer {
             block_executor,
             signing_key,
             current_slot: 0,
-            validator_address,
             config,
             next_validators_hash: [0; 32],
         }
@@ -657,6 +651,7 @@ impl BlockProducer {
     /// block for its height, keeping every validator's chain contiguous. The
     /// parent is always the actual latest committed block, so headers chain
     /// properly to their real predecessor.
+    #[tracing::instrument(name = "produce_block", skip_all, fields(current_slot = self.current_slot))]
     pub async fn produce_block(&mut self) -> Result<Block, Box<dyn std::error::Error>> {
         let slot = {
             let engine = self.bft_engine.lock().await;
@@ -763,6 +758,20 @@ impl BlockProducer {
             .public_key()
             .try_into()
             .map_err(|_| "signing key is not a 32-byte Ed25519 key")?;
+        // VRF proof over the parent's seed: its unique output seeds the
+        // next height's proposer schedule.
+        let secret: [u8; 32] = self
+            .signing_key
+            .to_bytes()
+            .try_into()
+            .map_err(|_| "signing key is not a 32-byte Ed25519 key")?;
+        header.seed_proof = common::vrf::prove(
+            &secret,
+            &common::types::seed_alpha(&parent.header.schedule_seed(), header.slot),
+        )
+        .ok_or("VRF proof failed")?
+        .0
+        .to_vec();
 
         // Step 7: Sign the header
         let header_hash = header.hash();
@@ -907,6 +916,7 @@ pub fn validate_block(
     if header.parent_hash != parent.hash() {
         return Err("parent hash does not match our tip".into());
     }
+    header.verify_seed_proof(&parent.header.schedule_seed())?;
     if header.timestamp < parent.header.timestamp {
         return Err(format!(
             "timestamp {} is before the parent's {}",
@@ -1064,7 +1074,6 @@ mod tests {
     fn make_test_setup() -> (BlockProducer, Arc<TxPool>) {
         let signing_key = SigningKey::from_bytes(&[1u8; 32]).unwrap();
         let public_key = signing_key.public_key();
-        let validator_addr = [0x01u8; 20];
 
         let validator = ValidatorInfo {
             public_key: public_key.clone(),
@@ -1101,7 +1110,6 @@ mod tests {
             bft_engine,
             executor,
             signing_key,
-            validator_addr,
             BlockProducerConfig::default(),
         );
 
@@ -1381,6 +1389,37 @@ mod tests {
         assert!(err.contains("more than once"), "{}", err);
     }
 
+    /// A produced block carries a valid VRF seed proof; a missing proof, one
+    /// for another parent, or one by another key makes the block invalid.
+    #[tokio::test]
+    async fn block_seed_proof_is_required_and_checked() {
+        let (mut producer, _pool) = make_test_setup();
+        let parent = producer.block_executor.latest_block().unwrap();
+        let block = producer.produce_block().await.unwrap();
+        assert_eq!(block.header.seed_proof.len(), common::vrf::PROOF_LEN);
+        assert!(validate_block(&block, &parent, &[], 0, &TEST_ROOT, 1, 30_000_000).is_ok());
+        assert_ne!(block.header.schedule_seed(), parent.header.schedule_seed());
+
+        let key = SigningKey::from_bytes(&[1u8; 32]).unwrap();
+        let check = |mut b: Block| {
+            b.header.signature = key.sign(&b.header.hash());
+            validate_block(&b, &parent, &[], 0, &TEST_ROOT, 1, 30_000_000)
+        };
+        let mut missing = block.clone();
+        missing.header.seed_proof.clear();
+        assert!(check(missing).unwrap_err().contains("VRF"));
+
+        let mut wrong_parent = block.clone();
+        let mut other = parent.clone();
+        other.header.timestamp += 1;
+        add_seed_proof(&mut wrong_parent.header, &other, [1u8; 32]);
+        assert!(check(wrong_parent).unwrap_err().contains("VRF"));
+
+        let mut other_key = block.clone();
+        add_seed_proof(&mut other_key.header, &parent, [2u8; 32]);
+        assert!(check(other_key).unwrap_err().contains("VRF"));
+    }
+
     /// The proposer sets a real timestamp; one before the parent's or far
     /// ahead of the validator's clock makes the block invalid.
     #[tokio::test]
@@ -1409,6 +1448,7 @@ mod tests {
         late_parent.header.timestamp = block.header.timestamp + 10;
         let mut child = resign(block, late_parent.header.timestamp - 1);
         child.header.parent_hash = late_parent.hash();
+        add_seed_proof(&mut child.header, &late_parent, [1u8; 32]);
         child.header.signature = key.sign(&child.header.hash());
         let err = validate_block(&child, &late_parent, &[], 0, &TEST_ROOT, 1, 30_000_000)
             .expect_err("timestamp before the parent");
@@ -1543,6 +1583,17 @@ mod tests {
         assert!(verify_last_commit(&first, &genesis, &set).is_err());
     }
 
+    /// Attach the proposer's VRF seed proof (secret key `seed`) for `parent`.
+    fn add_seed_proof(header: &mut Header, parent: &Block, seed: [u8; 32]) {
+        header.seed_proof = common::vrf::prove(
+            &seed,
+            &common::types::seed_alpha(&parent.header.schedule_seed(), header.slot),
+        )
+        .unwrap()
+        .0
+        .to_vec();
+    }
+
     #[test]
     fn block_with_unauthenticated_tx_is_invalid() {
         let parent = Block::genesis();
@@ -1558,6 +1609,7 @@ mod tests {
         header.extrinsics_root = compute_extrinsics_root(std::slice::from_ref(&forged));
         let key = ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]);
         header.proposer = key.verifying_key().to_bytes();
+        add_seed_proof(&mut header, &parent, [9u8; 32]);
         header.signature = {
             use ed25519_dalek::Signer;
             key.sign(&header.hash()).to_bytes().to_vec()
@@ -1581,6 +1633,7 @@ mod tests {
         header.extrinsics_root = compute_extrinsics_root(std::slice::from_ref(&big));
         let proposer = ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]);
         header.proposer = proposer.verifying_key().to_bytes();
+        add_seed_proof(&mut header, &parent, [9u8; 32]);
         header.signature = {
             use ed25519_dalek::Signer;
             proposer.sign(&header.hash()).to_bytes().to_vec()

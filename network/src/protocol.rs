@@ -17,9 +17,57 @@ pub struct BlockRequest {
     pub limit: u32,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct BlockResponse {
     pub blocks: Vec<Block>,
+    /// Blocks already in wire encoding (as stored on disk), sent instead of
+    /// `blocks` without decoding and re-encoding them. Never on the wire as
+    /// a field: the message is byte-identical to one built from `blocks`.
+    #[serde(skip)]
+    pub encoded: Vec<Vec<u8>>,
+}
+
+impl BlockResponse {
+    pub fn from_blocks(blocks: Vec<Block>) -> Self {
+        Self {
+            blocks,
+            encoded: Vec::new(),
+        }
+    }
+
+    /// A response from blocks in wire encoding (`common::wire`).
+    pub fn from_encoded(encoded: Vec<Vec<u8>>) -> Self {
+        Self {
+            blocks: Vec::new(),
+            encoded,
+        }
+    }
+
+    /// The message bytes: MessagePack `{"blocks": [<block>, ...]}`, exactly
+    /// what `common::wire::encode` produces for the same blocks.
+    fn to_wire(&self) -> Result<Vec<u8>, String> {
+        if self.encoded.is_empty() {
+            return common::wire::encode(self);
+        }
+        let n = self.encoded.len();
+        let mut out = Vec::with_capacity(16 + self.encoded.iter().map(Vec::len).sum::<usize>());
+        out.push(0x81); // map with one entry
+        out.push(0xa6); // str of 6 bytes
+        out.extend_from_slice(b"blocks");
+        if n < 16 {
+            out.push(0x90 | n as u8);
+        } else if n <= u16::MAX as usize {
+            out.push(0xdc);
+            out.extend_from_slice(&(n as u16).to_be_bytes());
+        } else {
+            out.push(0xdd);
+            out.extend_from_slice(&(n as u32).to_be_bytes());
+        }
+        for block in &self.encoded {
+            out.extend_from_slice(block);
+        }
+        Ok(out)
+    }
 }
 
 impl AsRef<str> for BlockExchangeProtocol {
@@ -81,7 +129,8 @@ impl Codec for BlockExchangeCodec {
     where
         T: AsyncWrite + Unpin + Send,
     {
-        let bytes = common::wire::encode(&res)
+        let bytes = res
+            .to_wire()
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         write_length_prefixed(io, &bytes).await
     }
@@ -171,6 +220,7 @@ mod tests {
                 last_commit_hash: [0; 32],
                 proposer: [0; 32],
                 next_validators_hash: [0; 32],
+                seed_proof: vec![],
             },
             extrinsics: vec![],
             commit: None,
@@ -259,14 +309,37 @@ mod tests {
         assert_eq!(req2, decoded2);
     }
 
+    #[test]
+    fn encoded_response_is_byte_identical() {
+        for n in [0usize, 1, 15, 16, 17, 300] {
+            let blocks: Vec<Block> = (0..n as u64).map(create_test_block).collect();
+            let encoded: Vec<Vec<u8>> = blocks
+                .iter()
+                .map(|b| common::wire::encode(b).unwrap())
+                .collect();
+            let direct = BlockResponse::from_blocks(blocks).to_wire().unwrap();
+            if n == 0 {
+                // An empty encoded response falls back to the struct path.
+                assert_eq!(
+                    BlockResponse::from_encoded(encoded).to_wire().unwrap(),
+                    direct
+                );
+                continue;
+            }
+            let raw = BlockResponse::from_encoded(encoded).to_wire().unwrap();
+            assert_eq!(raw, direct, "n={}", n);
+            let decoded: BlockResponse = common::wire::decode(&raw).unwrap();
+            assert_eq!(decoded.blocks.len(), n);
+        }
+    }
+
     #[tokio::test]
     async fn test_response_roundtrip() {
         let mut codec = BlockExchangeCodec;
         let protocol = BlockExchangeProtocol();
 
-        let original_response = BlockResponse {
-            blocks: vec![create_test_block(100), create_test_block(101)],
-        };
+        let original_response =
+            BlockResponse::from_blocks(vec![create_test_block(100), create_test_block(101)]);
 
         let mut write_buffer = Vec::new();
         let mut write_cursor = Cursor::new(&mut write_buffer);

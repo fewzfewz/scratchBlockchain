@@ -107,10 +107,11 @@ pub struct BftEngine {
 
     validators: HashMap<Vec<u8>, ValidatorInfo>,
     total_stake: u128,
-    /// Hash of the chain tip this height builds on (the proposed block's
-    /// parent); seeds the proposer schedule. Advanced by `decide`, and set by
-    /// the node at startup and after sync (`set_parent_hash`).
-    parent_hash: Hash,
+    /// Proposer-schedule seed of the chain tip this height builds on
+    /// (`Header::schedule_seed`, from the tip's VRF output). Advanced by
+    /// `decide`, and set by the node at startup and after sync
+    /// (`set_schedule_seed`).
+    schedule_seed: Hash,
 
     proposal: Option<Proposal>,
 
@@ -161,7 +162,7 @@ impl BftEngine {
         signing_key: crypto::SigningKey,
     ) -> Self {
         let mut engine = Self {
-            parent_hash: [0; 32],
+            schedule_seed: [0; 32],
             public_key,
             signing_key,
             height: start_height,
@@ -636,11 +637,12 @@ impl BftEngine {
         let mut block = proposal.block.clone();
         let proposer = proposal.proposer.clone();
         block.commit = Some(self.commit_certificate(round, hash));
+        let next_seed = block.header.schedule_seed();
         self.step = Step::Commit;
         let mut events = vec![BftEvent::FinalizeBlock(block, proposer)];
 
         // The decided block is the tip the next height builds on.
-        self.parent_hash = hash;
+        self.schedule_seed = next_seed;
         self.height += 1;
         self.round = 0;
         self.step = Step::Propose;
@@ -710,13 +712,13 @@ impl BftEngine {
             .map(|(hash, _)| hash)
     }
 
-    /// Set the chain tip the current height builds on.
-    pub fn set_parent_hash(&mut self, parent_hash: Hash) {
-        self.parent_hash = parent_hash;
+    /// Set the schedule seed of the chain tip the current height builds on.
+    pub fn set_schedule_seed(&mut self, seed: Hash) {
+        self.schedule_seed = seed;
     }
 
-    pub fn parent_hash(&self) -> Hash {
-        self.parent_hash
+    pub fn schedule_seed(&self) -> Hash {
+        self.schedule_seed
     }
 
     fn select_proposer(&self, height: u64, round: u64) -> Vec<u8> {
@@ -724,7 +726,7 @@ impl BftEngine {
             .validators
             .values()
             .map(|v| (v.public_key.as_slice(), v.stake));
-        match common::consensus_types::select_proposer(set, &self.parent_hash, height, round) {
+        match common::consensus_types::select_proposer(set, &self.schedule_seed, height, round) {
             Some(pk) => pk,
             None => {
                 tracing::error!("No validators with stake configured!");
@@ -956,6 +958,7 @@ mod tests {
                 last_commit_hash: [0; 32],
                 proposer: [0; 32],
                 next_validators_hash: [0; 32],
+                seed_proof: vec![],
             },
             extrinsics: vec![],
             commit: None,

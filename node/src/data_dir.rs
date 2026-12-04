@@ -31,7 +31,9 @@ use std::path::{Path, PathBuf};
 /// 2. `chaindb/` subdirectory; zero EVM storage slots deleted; strict
 ///    signatures; trusted checkpoints.
 /// 3. Blocks stored as MessagePack (`storage::encode_block`), not JSON.
-pub const STORAGE_FORMAT: u32 = 3;
+/// 4. Headers carry a VRF seed proof (`NEBULA_HEADER_V3`): every block hash
+///    changed.
+pub const STORAGE_FORMAT: u32 = 4;
 
 pub const DB_DIR: &str = "chaindb";
 pub const MANIFEST: &str = "chain_manifest.json";

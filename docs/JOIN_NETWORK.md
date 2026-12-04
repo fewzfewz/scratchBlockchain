@@ -132,6 +132,8 @@ snapshot is read between blocks).
 4. The validator set changes at epoch boundaries (every 20 blocks, about a
    minute). Then your node starts voting and proposing.
 
+Production validators should not be reachable from the internet: run them behind sentry nodes ([SENTRY_NODES.md](SENTRY_NODES.md)).
+
 Stay online: a validator that misses its proposer turns for a sustained
 period is jailed (it can `unjail` itself after the jail period). Signing two
 conflicting votes, e.g. by running the same key on two machines, is slashed.

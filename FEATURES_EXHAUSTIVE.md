@@ -1,5 +1,7 @@
 # Exhaustive Feature List
 
+> **Accuracy note (December 2026).** This document predates the mainnet audit and overstates parts of the system. In the running chain: execution is EVM (revm) plus native transfers, and **WASM contracts were removed**; the `zk`, `da` and `rollup` crates are **unused prototypes** (the "KZG" commitment is a SHA-256 Merkle root and the ZK "proof" is a hash), not part of the node; there is no sharding or layer 2. Throughput figures were never measured on a multi-node network. For what is actually implemented and still open, see [`MAINNET_AUDIT_REPORT.md`](MAINNET_AUDIT_REPORT.md).
+
 Based on actual source code analysis (not documentation claims).
 
 ---

@@ -18,7 +18,22 @@ pub const TX_DOMAIN: &[u8] = b"NEBULA_TX_V2";
 /// over it would be dropped by every peer and its round could never finish.
 pub const MAX_BLOCK_BYTES: usize = 1024 * 1024;
 /// V2 adds `timestamp`.
-pub const HEADER_DOMAIN: &[u8] = b"NEBULA_HEADER_V2";
+pub const HEADER_DOMAIN: &[u8] = b"NEBULA_HEADER_V3";
+
+/// Domain of the proposer-schedule seed (`Header::schedule_seed`) and of the
+/// VRF input (`seed_alpha`).
+pub const SEED_DOMAIN: &[u8] = b"NEBULA_SEED_V1";
+
+/// VRF input for the block at `slot` built on a parent whose schedule seed is
+/// `parent_seed`. Bound to the chain ID, like every consensus signature.
+pub fn seed_alpha(parent_seed: &Hash, slot: u64) -> Vec<u8> {
+    let mut alpha = Vec::with_capacity(SEED_DOMAIN.len() + 48);
+    alpha.extend_from_slice(SEED_DOMAIN);
+    alpha.extend_from_slice(&crate::consensus_types::consensus_chain_id().to_le_bytes());
+    alpha.extend_from_slice(parent_seed);
+    alpha.extend_from_slice(&slot.to_le_bytes());
+    alpha
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Header {
@@ -53,6 +68,14 @@ pub struct Header {
     /// a light client uses it to follow set changes.
     #[serde(default)]
     pub next_validators_hash: Hash,
+    /// The proposer's VRF proof (`vrf`, 80 bytes) over
+    /// `seed_alpha(parent's schedule seed, slot)`. Its output seeds the
+    /// proposer schedule of the next height. A VRF has exactly one valid
+    /// output per key and input, so the proposer cannot grind it (with the
+    /// parent hash as the seed it could, by varying its block). Empty only
+    /// for genesis.
+    #[serde(default)]
+    pub seed_proof: Vec<u8>,
 }
 
 impl Header {
@@ -71,7 +94,39 @@ impl Header {
             last_commit_hash: [0; 32],
             proposer: [0; 32],
             next_validators_hash: [0; 32],
+            seed_proof: Vec::new(),
         }
+    }
+
+    /// Seed of the proposer schedule for the height after this block. From
+    /// the VRF output if the header carries a proof (checked by
+    /// `verify_seed_proof` before the block is accepted), else from the
+    /// header hash (genesis).
+    pub fn schedule_seed(&self) -> Hash {
+        let mut h = Sha256::new();
+        h.update(SEED_DOMAIN);
+        match crate::vrf::proof_output(&self.seed_proof) {
+            Some(output) => {
+                h.update(b"vrf");
+                h.update(output);
+            }
+            None => {
+                h.update(b"hash");
+                h.update(self.hash());
+            }
+        }
+        h.finalize().into()
+    }
+
+    /// Check the VRF proof against the proposer's key and the parent's seed.
+    pub fn verify_seed_proof(&self, parent_seed: &Hash) -> Result<(), String> {
+        crate::vrf::verify(
+            &self.proposer,
+            &seed_alpha(parent_seed, self.slot),
+            &self.seed_proof,
+        )
+        .map(|_| ())
+        .ok_or_else(|| format!("block {} has an invalid VRF seed proof", self.slot))
     }
 
     /// Canonical, domain-separated header hash. Covers every field except the
@@ -91,6 +146,8 @@ impl Header {
         hasher.update(self.last_commit_hash);
         hasher.update(self.proposer);
         hasher.update(self.next_validators_hash);
+        hasher.update((self.seed_proof.len() as u64).to_le_bytes());
+        hasher.update(&self.seed_proof);
         hasher.finalize().into()
     }
 

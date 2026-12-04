@@ -4,7 +4,9 @@
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Docker](https://img.shields.io/badge/docker-ready-blue)](deployment/local/docker-compose.yml)
 
-**Nebula** is a modular blockchain with BFT consensus, EVM + WASM execution, built-in React UI (3D dashboard), cross-chain Ethereum bridge, DeFi/NFT pages, and published JavaScript (`npm install nebula-chain-sdk`) & Python (`pip install nebula-chain-sdk`) SDKs.
+**Nebula** is a Rust layer-1 blockchain with Tendermint-style BFT consensus, EVM execution (revm), a lock/mint bridge to Ethereum, a React UI, and JavaScript (`npm install nebula-chain-sdk`) & Python (`pip install nebula-chain-sdk`) SDKs.
+
+> **Status: pre-mainnet testnet.** Not externally audited. Every node executes and stores every block: there is no separate data-availability layer, no rollups and no zero-knowledge proofs in the running chain (the `da`, `zk` and `rollup` crates are unused prototypes, not part of the node). WASM contracts were removed. The authoritative list of what is done and what is open is [`MAINNET_AUDIT_REPORT.md`](MAINNET_AUDIT_REPORT.md); joining the network: [`docs/JOIN_NETWORK.md`](docs/JOIN_NETWORK.md).
 
 ---
 
@@ -164,7 +166,6 @@ Bridge address is auto-loaded in the UI from `/bridge-config.json`.
 | POST | `/faucet/request` | Test tokens |
 | GET | `/bridge/status` | Bridge vault, relayers, ETH RPC |
 | POST | `/bridge/mint` | Mint on Nebula after ETH lock |
-| POST | `/deploy_wasm` | Deploy WASM contract |
 | GET | `/governance` | Proposals & treasury |
 
 Full spec: [`docs/openapi.yaml`](docs/openapi.yaml) · Interactive UI: http://localhost:5173/api-docs

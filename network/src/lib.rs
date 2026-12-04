@@ -179,7 +179,8 @@ pub enum NetworkCommand {
     /// Send a block response back to a requesting peer
     SendBlockResponse {
         channel: ResponseChannel<BlockResponse>,
-        blocks: Vec<Block>,
+        /// Blocks in wire encoding, as stored (sent without re-encoding).
+        encoded: Vec<Vec<u8>>,
     },
 
     /// Return the list of currently connected peers (used to pick a sync source)
@@ -197,6 +198,11 @@ pub enum NetworkCommand {
     /// validly signed but meaningless votes. Stakes let gossip check that a
     /// proposal comes from the round's scheduled proposer.
     SetValidatorSet(Vec<(Vec<u8>, u128)>),
+
+    /// The node's chain tip and its proposer-schedule seed
+    /// (`Header::schedule_seed`), for checking the proposer of proposals
+    /// built on that tip.
+    SetChainTip { hash: [u8; 32], seed: [u8; 32] },
 }
 
 // ============================================================================
@@ -276,6 +282,8 @@ pub struct NetworkService {
     /// filtered, so a node still starting up does not drop consensus).
     /// Value: the validator's stake, for the proposer schedule.
     validator_keys: HashMap<Vec<u8>, u128>,
+    /// `(tip hash, tip schedule seed)` from `SetChainTip`.
+    chain_tip: Option<([u8; 32], [u8; 32])>,
 
     /// Inbound connection caps per IP / subnet, and the IP each counted
     /// inbound connection was charged to.
@@ -467,6 +475,7 @@ impl NetworkService {
             bytes_rx: 0,
             bytes_tx: 0,
             validator_keys: HashMap::new(),
+            chain_tip: None,
             ip_limits: ip_limits::IpLimits::default(),
             inbound_ips: HashMap::new(),
         };
@@ -964,27 +973,25 @@ impl NetworkService {
         self.validator_keys.contains_key(signer)
     }
 
-    /// Whether a proposal is signed by the scheduled proposer of its
-    /// (height, round), on top of the parent its block names. Everything else
-    /// is useless to consensus (the engine ignores it), so it is not relayed.
-    /// A validator could name a fake parent to pass this check, but then
-    /// every honest engine rejects the block, and it still spends that
-    /// validator's own message budget.
+    /// Whether a proposal built on our tip is signed by the scheduled
+    /// proposer of its (height, round). Everything else is useless to
+    /// consensus (the engine ignores it), so it is not relayed. The schedule
+    /// is seeded by the tip's VRF output, which only the node knows; a
+    /// proposal on another parent (a node behind or ahead of us) cannot be
+    /// checked here and is passed on to the engine's own checks.
     fn is_scheduled_proposer(&self, proposal: &common::consensus_types::Proposal) -> bool {
-        if self.validator_keys.is_empty() {
+        let Some((tip_hash, seed)) = self.chain_tip else {
+            return true;
+        };
+        if self.validator_keys.is_empty() || proposal.block.header.parent_hash != tip_hash {
             return true;
         }
         let set = self
             .validator_keys
             .iter()
             .map(|(key, stake)| (key.as_slice(), *stake));
-        common::consensus_types::select_proposer(
-            set,
-            &proposal.block.header.parent_hash,
-            proposal.height,
-            proposal.round,
-        )
-        .is_some_and(|expected| expected == proposal.proposer)
+        common::consensus_types::select_proposer(set, &seed, proposal.height, proposal.round)
+            .is_some_and(|expected| expected == proposal.proposer)
     }
 
     /// Handle network commands from the node
@@ -1038,12 +1045,12 @@ impl NetworkService {
                 );
             }
 
-            NetworkCommand::SendBlockResponse { channel, blocks } => {
+            NetworkCommand::SendBlockResponse { channel, encoded } => {
                 if let Err(e) = self
                     .swarm
                     .behaviour_mut()
                     .request_response
-                    .send_response(channel, BlockResponse { blocks })
+                    .send_response(channel, BlockResponse::from_encoded(encoded))
                 {
                     warn!("Failed to send block response: {:?}", e);
                 }
@@ -1052,6 +1059,10 @@ impl NetworkService {
             NetworkCommand::ListConnectedPeers(reply) => {
                 let peers: Vec<PeerId> = self.swarm.connected_peers().cloned().collect();
                 let _ = reply.send(peers);
+            }
+
+            NetworkCommand::SetChainTip { hash, seed } => {
+                self.chain_tip = Some((hash, seed));
             }
 
             NetworkCommand::SetValidatorSet(validators) => {
