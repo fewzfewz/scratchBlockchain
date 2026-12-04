@@ -87,36 +87,74 @@ pub(super) async fn handle_staking(
             "double_sign_slash_bps": st::DOUBLE_SIGN_SLASH_BPS.to_string(),
             "min_self_stake": st::MIN_SELF_STAKE.to_string(),
         },
+        "economics": economics_json(&state_trie, &chain_store, &set).await,
         "epoch_set": epoch_set,
         "epoch_set_hash": hex::encode(common::consensus_types::validator_set_hash(&set)),
         "unbonding": unbonding,
     })))
 }
 
+/// Inflation, supply and bonded ratio (fixed-point values as decimals).
+async fn economics_json(
+    state_trie: &Arc<Mutex<PatriciaTrie>>,
+    chain_store: &ChainStore,
+    set: &[common::consensus_types::ValidatorInfo],
+) -> serde_json::Value {
+    use crate::economics as ec;
+    let (Ok(state), Ok(validators)) = (
+        ec::load(state_trie).await,
+        crate::governance_store::load_validators(state_trie).await,
+    ) else {
+        return serde_json::Value::Null;
+    };
+    let supply = ec::supply(&state, chain_store, &validators);
+    let bonded: u128 = set.iter().map(|v| v.stake).sum();
+    let inflation: u128 = state.inflation.parse().unwrap_or(0);
+    let pct = |x: u128| x as f64 / ec::DEC as f64 * 100.0;
+    serde_json::json!({
+        "supply": supply.to_string(),
+        "bonded": bonded.to_string(),
+        "bonded_ratio_percent": pct(ec::mul_div(bonded, ec::DEC, supply)),
+        "inflation_percent": pct(inflation),
+        "annual_provisions": ec::mul_div(supply, inflation, ec::DEC).to_string(),
+        "issued": state.issued,
+        "burned": state.burned,
+        "params": {
+            "inflation_min_percent": pct(ec::INFLATION_MIN),
+            "inflation_max_percent": pct(ec::INFLATION_MAX),
+            "inflation_rate_change_percent": pct(ec::INFLATION_RATE_CHANGE),
+            "goal_bonded_percent": pct(ec::GOAL_BONDED),
+            "blocks_per_year": ec::BLOCKS_PER_YEAR.to_string(),
+        },
+    })
+}
+
 pub(super) async fn handle_delegations(
     address_str: String,
+    state_trie: Arc<Mutex<PatriciaTrie>>,
     chain_store: Arc<ChainStore>,
 ) -> Result<impl warp::Reply, Infallible> {
     let delegations_key = [b"delegations/", address_str.as_bytes()].concat();
-    match chain_store.get_state(&delegations_key) {
-        Ok(Some(encoded)) => {
-            if let Ok(dels) = serde_json::from_slice::<Vec<DelegationInfo>>(&encoded) {
-                Ok(warp::reply::json(&DelegationsResponse {
-                    delegations: dels,
-                    address: address_str,
-                }))
-            } else {
-                Ok(warp::reply::json(&DelegationsResponse {
-                    delegations: vec![],
-                    address: address_str,
-                }))
-            }
-        }
-        _ => Ok(warp::reply::json(&DelegationsResponse {
-            delegations: vec![],
-            address: address_str,
-        })),
-    }
+    let delegations = chain_store
+        .get_state(&delegations_key)
+        .ok()
+        .flatten()
+        .and_then(|encoded| serde_json::from_slice::<Vec<DelegationInfo>>(&encoded).ok())
+        .unwrap_or_default();
+    let pending = match hex::decode(address_str.trim_start_matches("0x"))
+        .ok()
+        .and_then(|b| <[u8; 20]>::try_from(b.as_slice()).ok())
+    {
+        Some(address) => crate::economics::pending_rewards(&state_trie, &chain_store, &address)
+            .await
+            .unwrap_or(0),
+        None => 0,
+    };
+    Ok(warp::reply::json(&DelegationsResponse {
+        delegations,
+        address: address_str,
+        pending_rewards: pending.to_string(),
+    }))
 }
 
 pub(super) async fn handle_governance(

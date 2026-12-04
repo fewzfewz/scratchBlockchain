@@ -1,0 +1,17 @@
+[package]
+name = "loadgen"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Load generator: signed transfers at a target rate, measured inclusion and latency"
+
+[dependencies]
+common = { path = "../../common" }
+tokio = { version = "1", features = ["full"] }
+reqwest = { version = "0.11", features = ["json"] }
+serde_json = "1.0"
+clap = { version = "4.4", features = ["derive", "env"] }
+ed25519-dalek = "2"
+hex = "0.4"
+anyhow = "1.0"
+rand = "0.8"

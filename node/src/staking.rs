@@ -359,6 +359,9 @@ pub async fn undelegate(
         ));
     }
 
+    // Pay what these entries earned so far (at their old amounts).
+    let earned = crate::economics::settle(&mut list, &load_validators(trie).await?, Some(&val_hex));
+
     // Take from this validator's entries, oldest first.
     let mut left = amount;
     for d in list.iter_mut().filter(|d| is_mine(d)) {
@@ -386,10 +389,12 @@ pub async fn undelegate(
     persist_validators(trie, &validators).await?;
     queue_unbonding(trie, sender, &val_hex, amount, slot).await?;
     // Last: the caller undoes trie writes if anything above fails, but not
-    // this account-state write.
+    // these account-state writes.
     chain_store
         .put_state(&key, &serde_json::to_vec(&list).map_err(|e| e.to_string())?)
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    crate::accounts::credit(chain_store, sender, earned).map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 /// `unjail`: a jailed validator rejoins (at the next epoch) once its jail

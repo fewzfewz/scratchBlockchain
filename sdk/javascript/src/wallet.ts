@@ -278,6 +278,16 @@ export class ConnectedWallet {
     return this.submitGovernanceAction({ action: "delegate", validator, amount });
   }
 
+  /** Start returning `amount` wei delegated to `validator` (pays rewards earned so far). */
+  async undelegate(validator: string, amount: string): Promise<any> {
+    return this.submitGovernanceAction({ action: "undelegate", validator, amount });
+  }
+
+  /** Pay this account's unclaimed delegator rewards (see `GET /delegations/{address}`). */
+  async claimRewards(): Promise<any> {
+    return this.submitGovernanceAction({ action: "claim_rewards" });
+  }
+
   async vote(proposalId: number, choice: "yes" | "no" | "abstain"): Promise<any> {
     return this.submitGovernanceAction({
       action: "vote",

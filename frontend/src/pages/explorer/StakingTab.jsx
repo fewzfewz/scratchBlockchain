@@ -17,24 +17,25 @@ export default function StakingTab() {
   const [delegations, setDelegations] = useState(null)
   const [checked, setChecked] = useState(false)
   const [stakeAmount, setStakeAmount] = useState('1000')
-
-  // The node's reward rule (node/src/rewards.rs): each block pays its
-  // proposer 10 NBL and splits 1 NBL among the validators that signed the
-  // previous block. Proposers are chosen in proportion to stake.
-  const PROPOSER_REWARD = 10
-  const VOTE_REWARD = 1
+  const [pending, setPending] = useState(null)
+  // Issuance (node/src/economics.rs): inflation follows the staked share of
+  // the supply, and each block's provision is split by stake among the
+  // validators that signed, then between each validator's commission, its
+  // own stake and its delegators.
+  const [economics, setEconomics] = useState(null)
 
   useEffect(() => {
     let active = true
     const fetch = async () => {
       try {
         const [sr, vr] = await Promise.all([
-          window.fetch(`${getApiUrl()}/status`),
+          window.fetch(`${getApiUrl()}/staking`),
           window.fetch(`${getApiUrl()}/validators`),
         ])
         if (!sr.ok || !vr.ok) throw new Error('Failed to fetch')
         const sd = await sr.json()
         const vd = await vr.json()
+        if (active) setEconomics(sd.economics || null)
         const vals = Array.isArray(vd) ? vd : vd.validators || []
         if (!active) return
         const totalStake = vals.reduce((s, v) => s + Number(v.stake || 0), 0)
@@ -63,7 +64,8 @@ export default function StakingTab() {
       if (!res.ok) throw new Error()
       const data = await res.json()
       setDelegations(Array.isArray(data) ? data : data.delegations || [])
-    } catch { setDelegations([]) }
+      setPending(data.pending_rewards ?? null)
+    } catch { setDelegations([]); setPending(null) }
     finally { setChecked(true) }
   }
 
@@ -74,9 +76,13 @@ export default function StakingTab() {
 
   const totalNbl = (stats?.totalStake || 0) / 1e18
   const stake = parseFloat(stakeAmount) || 0
-  const share = stake > 0 ? stake / (totalNbl + stake) : 0
-  const n = (stats?.activeValidators || 0) + 1
-  const per1000 = 1000 * (share * PROPOSER_REWARD + VOTE_REWARD / n)
+  const bondedNbl = Number(economics?.bonded || 0) / 1e18
+  const annualNbl = Number(economics?.annual_provisions || 0) / 1e18
+  // Your share of a year's provision if you add `stake` (before commission).
+  const share = stake > 0 ? stake / (bondedNbl + stake) : 0
+  const perYear = annualNbl * share
+  const apr = stake > 0 ? (perYear / stake) * 100 : 0
+  const pct = (x) => x == null ? '--' : `${Number(x).toFixed(2)}%`
 
   return (
     <div className="space-y-6">
@@ -84,7 +90,7 @@ export default function StakingTab() {
         <Stat icon={Coins} label="Total staked" value={`${totalNbl.toLocaleString(undefined, { maximumFractionDigits: 0 })} NBL`} />
         <Stat label="Validators" value={fmt(stats?.activeValidators)} sub={`${fmt(stats?.totalValidators)} registered`} />
         <Stat label="Avg commission" value={`${(stats?.avgCommission || 0).toFixed(1)}%`} />
-        <Stat label="Issued per block" value={`${PROPOSER_REWARD + VOTE_REWARD} NBL`} sub="10 proposer + 1 to signers" />
+        <Stat label="Inflation" value={pct(economics?.inflation_percent)} sub={`staked ${pct(economics?.bonded_ratio_percent)} of supply (goal ${pct(economics?.params?.goal_bonded_percent)})`} />
       </div>
 
       <div className="grid lg:grid-cols-2 gap-6">
@@ -93,11 +99,11 @@ export default function StakingTab() {
             <input value={stakeAmount} onChange={(e) => setStakeAmount(e.target.value)} inputMode="decimal" className={inputClass} />
           </Field>
           <div className="mt-5 grid grid-cols-2 gap-3">
-            <Stat label="Share of stake" value={`${(share * 100).toFixed(2)}%`} sub="≈ share of blocks you propose" />
-            <Stat label="Per 1,000 blocks" value={`${per1000.toLocaleString(undefined, { maximumFractionDigits: 2 })} NBL`} sub="before commission" />
+            <Stat label="Per year" value={`${perYear.toLocaleString(undefined, { maximumFractionDigits: 2 })} NBL`} sub="at today's inflation, before commission" />
+            <Stat label="APR" value={`${apr.toFixed(2)}%`} sub={`share of stake ${(share * 100).toFixed(2)}%`} />
           </div>
           <p className="mt-4 text-xs text-slate-500">
-            Rewards follow the node's rule: {PROPOSER_REWARD} NBL to each block's proposer, {VOTE_REWARD} NBL split among the previous block's signers.
+            New tokens are issued every block at {pct(economics?.inflation_percent)} a year of the supply, split by stake among the validators that signed the previous block. Inflation moves between {pct(economics?.params?.inflation_min_percent)} and {pct(economics?.params?.inflation_max_percent)}: up while less than {pct(economics?.params?.goal_bonded_percent)} of the supply is staked, down above it. Delegators receive their validator's share minus its commission, and collect it with a <code>claim_rewards</code> transaction.
           </p>
           <Link to="/validators/onboard" className="mt-4 inline-flex items-center gap-1.5 text-sm font-medium text-blue-600 dark:text-blue-300 hover:underline">
             Register as a validator <ArrowRight className="w-3.5 h-3.5" />
@@ -109,6 +115,11 @@ export default function StakingTab() {
             <input value={address} onChange={(e) => setAddress(e.target.value.trim())} placeholder="0x…" aria-label="Delegator address" className={`${inputClass} font-mono`} />
             <Button type="submit" icon={Search}>Look up</Button>
           </form>
+          {checked && pending != null && (
+            <p className="mt-4 text-sm text-slate-600 dark:text-slate-300">
+              Unclaimed rewards: <span className="tabular-nums font-medium text-slate-900 dark:text-white">{fmtStake(pending)}</span>
+            </p>
+          )}
           {checked && (delegations?.length ? (
             <ul className="mt-4 divide-y divide-slate-100 dark:divide-slate-800">
               {delegations.map((d, i) => (

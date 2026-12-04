@@ -20,7 +20,7 @@ use crate::runtime_upgrade::RuntimeVersion;
 pub const GOVERNANCE_KEY: &[u8] = b"governance";
 
 /// Initial treasury balance (smallest token unit) seeded at genesis.
-const SEED_TREASURY_BALANCE: u128 = 5_000_000_000_000_000_000;
+pub const SEED_TREASURY_BALANCE: u128 = 5_000_000_000_000_000_000;
 
 /// Load the persisted governance state, seeding it if the trie has none.
 pub async fn load_or_init(
@@ -245,6 +245,8 @@ pub async fn apply_extrinsics(
 ///   as its consensus key, bonding `stake` from the sender's balance.
 /// - `{"action":"delegate","validator":"0x…","amount":"<wei>"}` bonds
 ///   `amount` from the sender's balance to a registered validator.
+/// - `{"action":"claim_rewards"}` pays the sender's pending delegator
+///   rewards (`economics`).
 ///
 /// They used to be RPC calls that wrote any stake into one node's state
 /// without moving any tokens.
@@ -267,6 +269,7 @@ fn staking_action(payload: &[u8]) -> Option<(String, serde_json::Value)> {
             | "unjail"
             | "evidence"
             | "proposal_evidence"
+            | "claim_rewards"
     )
     .then_some((action, value))
 }
@@ -362,6 +365,15 @@ async fn apply_staking_action(
                 .await
         }
         "unjail" => crate::staking::unjail(trie, &tx.sender, &tx.public_key, slot).await,
+        "claim_rewards" => {
+            let amount = crate::economics::claim(trie, chain_store, &tx.sender).await?;
+            info!(
+                "Delegator {} claimed {} in rewards",
+                hex::encode(&tx.sender[..6]),
+                amount
+            );
+            Ok(())
+        }
         "evidence" => {
             let evidence: common::consensus_types::DoubleSignEvidence = value
                 .get("evidence")
@@ -591,6 +603,12 @@ pub async fn apply_delegate(
         .ok_or("Delegation total overflow")?
         .to_string();
     entry.delegator_count = entry.delegator_count.saturating_add(1);
+    // The new delegation earns from now on.
+    let reward_index = if entry.reward_index.is_empty() {
+        "0".to_string()
+    } else {
+        entry.reward_index.clone()
+    };
     persist_validators(trie, &validators).await?;
 
     let delegator_hex = format!("0x{}", hex::encode(delegator));
@@ -604,6 +622,7 @@ pub async fn apply_delegate(
     list.push(serde_json::json!({
         "validator_address": val_hex,
         "amount": amount.to_string(),
+        "reward_index": reward_index,
     }));
     chain_store
         .put_state(&key, &serde_json::to_vec(&list).map_err(|e| e.to_string())?)
@@ -646,6 +665,7 @@ pub async fn register_validator(
         missed_in_row: 0,
         missed_since: 0,
         slashed: String::new(),
+        reward_index: "0".to_string(),
     });
     persist_validators(trie, &validators).await
 }
@@ -686,6 +706,10 @@ pub(crate) struct ValidatorEntry {
     /// Total stake burned by slashing.
     #[serde(default)]
     pub(crate) slashed: String,
+    /// Delegator reward per staked wei since genesis, scaled by 1e18
+    /// (`economics`).
+    #[serde(default)]
+    pub(crate) reward_index: String,
 }
 
 pub(crate) async fn load_validators(

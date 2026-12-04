@@ -14,7 +14,6 @@
 //! 4. When finalized, `execute_and_commit()` runs
 
 use crate::tx_pool::TxPool;
-use common::crypto::SigningKey;
 use common::types::{Block, Header, Transaction};
 use consensus::BftEngine;
 use execution::evm::{EvmExecutor, SignedTransaction, TransactionReceipt};
@@ -596,8 +595,8 @@ pub struct BlockProducer {
     /// Block executor for finalization
     block_executor: BlockExecutor,
 
-    /// Validator's signing key
-    signing_key: SigningKey,
+    /// Validator's signer (local key or remote signer)
+    signing_key: common::remote_signer::ValidatorSigner,
 
     /// Current slot (block height) being produced
     current_slot: u64,
@@ -616,14 +615,14 @@ impl BlockProducer {
         tx_pool: Arc<TxPool>,
         bft_engine: Arc<Mutex<BftEngine>>,
         block_executor: BlockExecutor,
-        signing_key: SigningKey,
+        signing_key: impl Into<common::remote_signer::ValidatorSigner>,
         config: BlockProducerConfig,
     ) -> Self {
         Self {
             tx_pool,
             bft_engine,
             block_executor,
-            signing_key,
+            signing_key: signing_key.into(),
             current_slot: 0,
             config,
             next_validators_hash: [0; 32],
@@ -760,22 +759,13 @@ impl BlockProducer {
             .map_err(|_| "signing key is not a 32-byte Ed25519 key")?;
         // VRF proof over the parent's seed: its unique output seeds the
         // next height's proposer schedule.
-        let secret: [u8; 32] = self
-            .signing_key
-            .to_bytes()
-            .try_into()
-            .map_err(|_| "signing key is not a 32-byte Ed25519 key")?;
-        header.seed_proof = common::vrf::prove(
-            &secret,
-            &common::types::seed_alpha(&parent.header.schedule_seed(), header.slot),
-        )
-        .ok_or("VRF proof failed")?
-        .0
-        .to_vec();
+        header.seed_proof = self.signing_key.vrf_prove(&common::types::seed_alpha(
+            &parent.header.schedule_seed(),
+            header.slot,
+        ))?;
 
         // Step 7: Sign the header
-        let header_hash = header.hash();
-        header.signature = self.signing_key.sign(&header_hash);
+        header.signature = self.signing_key.sign_header(&header)?;
 
         let mut block = Block::new(header, valid_transactions.clone());
         block.last_commit = last_commit;
@@ -1063,6 +1053,7 @@ pub fn verify_last_commit(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use common::crypto::SigningKey;
     use consensus::ValidatorInfo;
     use execution::evm::{EvmExecutor, InMemoryStore};
     use mempool::MempoolConfig;

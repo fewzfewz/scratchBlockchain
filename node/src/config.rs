@@ -202,6 +202,17 @@ pub struct ValidatorConfig {
     /// Path to validator key file (overrides data_dir)
     #[serde(default)]
     pub key_file: Option<String>,
+
+    /// Remote signer (`nebula-signer`) holding the validator key, as
+    /// `host:port`. When set, the node has no validator key of its own.
+    /// Env: `NODE_VALIDATOR_REMOTE_SIGNER`.
+    #[serde(default)]
+    pub remote_signer: Option<String>,
+
+    /// 32-byte hex key authenticating requests to the remote signer (the
+    /// signer's `--auth-key`). Env: `NODE_VALIDATOR_REMOTE_SIGNER_AUTH_KEY`.
+    #[serde(default)]
+    pub remote_signer_auth_key: Option<String>,
 }
 
 /// Storage configuration
@@ -550,6 +561,12 @@ impl NodeConfig {
         if let Ok(val) = env::var("NODE_VALIDATOR_ENABLED") {
             self.validator.enabled = val.parse().unwrap_or(false);
         }
+        if let Ok(val) = env::var("NODE_VALIDATOR_REMOTE_SIGNER") {
+            self.validator.remote_signer = Some(val).filter(|v| !v.is_empty());
+        }
+        if let Ok(val) = env::var("NODE_VALIDATOR_REMOTE_SIGNER_AUTH_KEY") {
+            self.validator.remote_signer_auth_key = Some(val).filter(|v| !v.is_empty());
+        }
         if let Ok(val) = env::var("NODE_NETWORK_TRUSTED_CHECKPOINTS") {
             match node::checkpoints::Checkpoints::parse_list(&val) {
                 Ok(list) => {
@@ -660,6 +677,8 @@ impl NodeConfig {
                 enabled: true,
                 commission_rate: Some("0.05".to_string()),
                 key_file: None,
+                remote_signer: None,
+                remote_signer_auth_key: None,
             },
             storage: StorageConfig {
                 data_dir: "./data".to_string(),

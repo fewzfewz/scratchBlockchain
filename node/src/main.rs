@@ -32,11 +32,11 @@ use tracing::{debug, info, warn};
 
 // Import from our modules
 mod config;
-mod rewards;
+#[cfg(feature = "otlp")]
+mod otlp;
 mod sync;
 
 use config::NodeConfig;
-use rewards::{RewardConfig, RewardManager};
 
 // External imports
 use common::consensus_types::ConsensusMessage;
@@ -343,7 +343,6 @@ struct Node {
     block_producer: Arc<Mutex<BlockProducer>>,
 
     // Economic components
-    reward_manager: Arc<Mutex<RewardManager>>,
 
     // Transaction pool (mempool + MEV + account abstraction)
     tx_pool: Arc<TxPool>,
@@ -381,6 +380,11 @@ struct Node {
     sync_peer: Option<PeerId>,
     last_sync_attempt_at: Instant,
     last_finalize_at: Instant,
+    /// Target time between blocks (`consensus.block_time_ms`).
+    block_time: Duration,
+    /// Our round-0 proposal, held back until the block time has passed
+    /// since the last commit: (height, round, due).
+    pending_propose: Option<(u64, u64, Instant)>,
     /// Set when the consensus engine signals that we are behind peers
     /// (BehindSync/NeedBlock) so the next sync tick triggers a fetch promptly.
     sync_requested: bool,
@@ -551,6 +555,21 @@ impl Node {
             node::governance_store::load_or_init(&state_trie).await?;
             node::runtime_upgrade_store::load_or_init(&state_trie).await?;
 
+            // Supply at genesis, the base inflation is computed on.
+            let mut genesis_supply = node::governance_store::SEED_TREASURY_BALANCE;
+            for amount in genesis_config
+                .accounts
+                .iter()
+                .map(|a| a.balance)
+                .chain(genesis_config.validators.iter().map(|v| v.stake))
+            {
+                genesis_supply = genesis_supply
+                    .checked_add(amount)
+                    .ok_or("genesis supply overflows u128")?;
+            }
+            node::economics::init_genesis(&state_trie, genesis_supply).await?;
+            info!("🪙 Genesis supply {}", genesis_supply);
+
             // Store genesis block
             let genesis_block = Block::genesis();
             let block_hash = genesis_block.hash();
@@ -589,7 +608,38 @@ impl Node {
         // 4. Load Validator Keys
         // ================================================================
         let key_path = PathBuf::from(data_dir).join("validator_key.json");
-        let signing_key = load_or_generate_key(&key_path)?;
+        let signing_key: common::remote_signer::ValidatorSigner =
+            match &config.validator.remote_signer {
+                Some(address) => {
+                    let auth_key = hex::decode(
+                        config
+                            .validator
+                            .remote_signer_auth_key
+                            .as_deref()
+                            .ok_or("validator.remote_signer needs remote_signer_auth_key")?
+                            .trim(),
+                    )?;
+                    if auth_key.len() != 32 {
+                        return Err("remote_signer_auth_key must be 32 bytes of hex".into());
+                    }
+                    let address = address.clone();
+                    let remote = tokio::task::spawn_blocking(move || {
+                        common::remote_signer::RemoteSigner::connect(&address, auth_key)
+                    })
+                    .await??;
+                    info!(
+                        "🔐 Remote signer {} holds validator key {}",
+                        config
+                            .validator
+                            .remote_signer
+                            .as_deref()
+                            .unwrap_or_default(),
+                        hex::encode(remote.public_key())
+                    );
+                    common::remote_signer::ValidatorSigner::Remote(Arc::new(remote))
+                }
+                None => load_or_generate_key(&key_path)?.into(),
+            };
         let public_key = signing_key.public_key();
 
         // ================================================================
@@ -681,6 +731,9 @@ impl Node {
             bft_start_height,
             signing_key.clone(),
         );
+        // Blocks are spaced by the target block time (it used to be
+        // ignored: blocks came as fast as consensus finished, ~0.2 s).
+        engine.set_commit_delay(Duration::from_millis(config.consensus.block_time_ms));
         // The proposer schedule is seeded by the tip this height builds on
         // (its VRF output).
         {
@@ -745,8 +798,6 @@ impl Node {
         // ================================================================
         // 12. Initialize Economic Components
         // ================================================================
-        let reward_config = RewardConfig::default();
-        let reward_manager = Arc::new(Mutex::new(RewardManager::new(reward_config)));
 
         // ================================================================
         // 13. Initialize Network
@@ -894,13 +945,21 @@ impl Node {
             );
         }
 
+        // Signs evidence transactions. With a remote signer the validator
+        // key is not here, so evidence uses a separate local key (its
+        // account needs a little balance for fees).
         let evidence_key = {
-            let seed: [u8; 32] = signing_key
+            let key = match signing_key.local_key() {
+                Some(key) => key.clone(),
+                None => load_or_generate_key(&PathBuf::from(data_dir).join("evidence_key.json"))?,
+            };
+            let seed: [u8; 32] = key
                 .to_bytes()
                 .try_into()
-                .map_err(|_| "validator key is not a 32-byte Ed25519 seed")?;
+                .map_err(|_| "evidence key is not a 32-byte Ed25519 seed")?;
             ed25519_dalek::SigningKey::from_bytes(&seed)
         };
+        let block_time = Duration::from_millis(config.consensus.block_time_ms);
         Ok(Self {
             config,
             chain_store,
@@ -916,7 +975,6 @@ impl Node {
             finality_gadget,
             block_executor,
             block_producer,
-            reward_manager,
             tx_pool,
             evidence_key,
             reported_equivocators: std::collections::HashSet::new(),
@@ -933,6 +991,8 @@ impl Node {
             sync_peer: None,
             last_sync_attempt_at: Instant::now(),
             last_finalize_at: Instant::now(),
+            block_time,
+            pending_propose: None,
             sync_requested: false,
             prune_config,
         })
@@ -985,6 +1045,12 @@ impl Node {
                     let mut engine = self.bft_engine.lock().await;
                     if let Some(timeout) = engine.check_timeout() {
                         pending_events.push(timeout);
+                    }
+                    if let Some((height, round, due)) = self.pending_propose {
+                        if Instant::now() >= due {
+                            self.pending_propose = None;
+                            pending_events.push(BftEvent::NewRound(height, round));
+                        }
                     }
                 }
 
@@ -1109,7 +1175,21 @@ impl Node {
                     engine.is_proposer(height, round)
                 };
 
-                if is_proposer {
+                // Hold a round-0 proposal until the block time has passed
+                // since the last commit (later rounds propose at once).
+                let wait = self
+                    .block_time
+                    .saturating_sub(self.last_finalize_at.elapsed());
+                if is_proposer && round == 0 && !wait.is_zero() {
+                    self.pending_propose = Some((height, round, Instant::now() + wait));
+                    return Ok(());
+                }
+                let still_here = {
+                    let engine = self.bft_engine.lock().await;
+                    (engine.height, engine.round, engine.step)
+                        == (height, round, common::consensus_types::Step::Propose)
+                };
+                if is_proposer && still_here {
                     info!("🎁 I am the proposer for round {}/{}", height, round);
                     let mut producer = self.block_producer.lock().await;
                     match node::staking::next_validators_hash(
@@ -1645,7 +1725,7 @@ impl Node {
         block: &Block,
         proposer: Vec<u8>,
     ) -> Result<Vec<execution::evm::TransactionReceipt>, Box<dyn std::error::Error>> {
-        // Vote rewards go to the validators whose precommits finalized the
+        // Issuance goes to the validators whose precommits finalized the
         // parent, as listed in the block's last commit. The proposer picked
         // that certificate and the header commits to it, so every node pays
         // the same validators (a node's own collected precommits differ, which
@@ -1698,15 +1778,31 @@ impl Node {
             .map_err(|e| format!("recording block stats: {}", e))?;
         }
 
-        let rewards = {
-            let mut rm = self.reward_manager.lock().await;
-            rm.process_block(block, proposer, &voters)
+        // Issuance: inflation follows the bonded ratio, and the provision
+        // goes to the set that certified this block, by stake.
+        // Only validators that signed the last commit earn; an offline one
+        // earns nothing. (Block 1 has no last commit: everyone earns.)
+        let signers: Vec<_> = certifying
+            .iter()
+            .filter(|v| voters.contains(&v.public_key))
+            .cloned()
+            .collect();
+        let earners = if signers.is_empty() {
+            &certifying
+        } else {
+            &signers
         };
-        for (validator, amount) in rewards {
-            if amount > 0 {
-                self.apply_reward(&validator, amount)?;
-            }
-        }
+        let issuance = node::economics::distribute(&self.state_trie, &self.chain_store, earners)
+            .await
+            .map_err(|e| format!("issuance: {}", e))?;
+        debug!(
+            "🪙 Block {}: issued {} (inflation {} bps, bonded {} of {})",
+            block.header.slot,
+            issuance.paid,
+            issuance.inflation / (node::economics::DEC / 10_000),
+            issuance.bonded,
+            issuance.supply
+        );
 
         // Governance actions, from authenticated txs only
         let authenticated = node::block_producer::BlockExecutor::successful_txs(block, &receipts);
@@ -1755,6 +1851,9 @@ impl Node {
             node::governance_store::collect_treasury_fee(&self.state_trie, to_treasury)
                 .await
                 .map_err(|e| format!("treasury fee collection: {}", e))?;
+            node::economics::record_burn(&self.state_trie, fees.burned - to_treasury)
+                .await
+                .map_err(|e| format!("recording burned fees: {}", e))?;
         }
 
         Ok(receipts)
@@ -2304,17 +2403,6 @@ impl Node {
         Ok(())
     }
 
-    /// Credit a validator's reward account (address derived from its key).
-    fn apply_reward(
-        &mut self,
-        validator: &[u8],
-        amount: u128,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        let address = node::accounts::address_of_public_key(validator);
-        node::accounts::credit(&self.chain_store, &address, amount)?;
-        Ok(())
-    }
-
     /// Put double-sign evidence on chain as a staking transaction signed by
     /// this validator, so every node slashes the equivocator (a local record
     /// alone changes nothing).
@@ -2562,21 +2650,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tracing_subscriber::EnvFilter::try_from_default_env()
             .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"))
     };
-    if std::env::var("NODE_LOG_FORMAT").is_ok_and(|f| f.eq_ignore_ascii_case("json")) {
-        tracing_subscriber::fmt()
-            .json()
-            .with_current_span(true)
-            .with_span_list(true)
-            .with_env_filter(filter())
-            .with_target(true)
-            .init();
-    } else {
-        tracing_subscriber::fmt()
-            .with_env_filter(filter())
-            .with_target(true)
-            .with_thread_ids(true)
-            .init();
-    }
+    use tracing_subscriber::prelude::*;
+    let fmt_layer =
+        if std::env::var("NODE_LOG_FORMAT").is_ok_and(|f| f.eq_ignore_ascii_case("json")) {
+            tracing_subscriber::fmt::layer()
+                .json()
+                .with_current_span(true)
+                .with_span_list(true)
+                .with_target(true)
+                .boxed()
+        } else {
+            tracing_subscriber::fmt::layer()
+                .with_target(true)
+                .with_thread_ids(true)
+                .boxed()
+        };
+    let registry = tracing_subscriber::registry()
+        .with(filter())
+        .with(fmt_layer);
+    // OTEL_EXPORTER_OTLP_ENDPOINT exports spans (build with `--features otlp`).
+    #[cfg(feature = "otlp")]
+    registry.with(otlp::layer()?).init();
+    #[cfg(not(feature = "otlp"))]
+    registry.init();
 
     let cli = Cli::parse();
 

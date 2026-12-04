@@ -33,7 +33,9 @@ use std::path::{Path, PathBuf};
 /// 3. Blocks stored as MessagePack (`storage::encode_block`), not JSON.
 /// 4. Headers carry a VRF seed proof (`NEBULA_HEADER_V3`): every block hash
 ///    changed.
-pub const STORAGE_FORMAT: u32 = 4;
+/// 5. Bonded-ratio inflation (`economics/state` in the trie, validator
+///    `reward_index`): the state transition changed.
+pub const STORAGE_FORMAT: u32 = 5;
 
 pub const DB_DIR: &str = "chaindb";
 pub const MANIFEST: &str = "chain_manifest.json";

@@ -121,6 +121,8 @@ pub(super) struct DelegationInfo {
 pub(super) struct DelegationsResponse {
     pub(super) delegations: Vec<DelegationInfo>,
     pub(super) address: String,
+    /// Delegator rewards not yet claimed (wei; `claim_rewards` pays them).
+    pub(super) pending_rewards: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

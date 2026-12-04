@@ -15,10 +15,12 @@ members = [
     "interop/fuzz",
     "consensus/fuzz",
     "tools/genesis-builder",
+    "tools/loadgen",
     "runtime",
     "monitoring",
     "benchmarks",
     "relayer",
+    "signer",
 ]
 resolver = "2"
 

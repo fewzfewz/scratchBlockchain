@@ -3,6 +3,7 @@ pub mod bridge;
 pub mod consensus_types;
 pub mod crypto;
 pub mod merkle;
+pub mod remote_signer;
 pub mod traits;
 pub mod types;
 pub mod validation;

@@ -444,12 +444,15 @@ impl RpcServer {
             .and(with_arc(chain_store.clone()))
             .and_then(|_, chain_store| handle_block_latest(chain_store));
 
-        // GET /delegations/{address} - Get delegations for an address
+        // GET /delegations/{address} - Delegations of an address and its unclaimed rewards
         let delegations = warp::path!("delegations" / String)
             .and(with_rate_limit.clone())
             .and(warp::get())
+            .and(with_arc(state_trie.clone()))
             .and(with_arc(chain_store.clone()))
-            .and_then(|address, _, chain_store| handle_delegations(address, chain_store));
+            .and_then(|address, _, state_trie, chain_store| {
+                handle_delegations(address, state_trie, chain_store)
+            });
 
         // GET /governance - On-chain governance state (proposals, treasury, params)
         let governance = warp::path("governance")

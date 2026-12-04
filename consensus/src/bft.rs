@@ -3,7 +3,6 @@ use common::consensus_types::{
     is_one_third_plus, is_quorum, CommitCertificate, DoubleSignEvidence, Proposal,
     ProposalEquivocationEvidence, Step, Vote,
 };
-use common::crypto;
 use common::types::{Block, Hash};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -28,6 +27,11 @@ pub struct TimeoutConfig {
     /// step.
     pub timeout_delta_ms: u64,
     pub max_timeout_ms: u64,
+    /// Time between a commit and the next height's proposal (the target
+    /// block time, CometBFT's `timeout_commit`): the proposer waits this long
+    /// before proposing at round 0, so the next height's propose timeout is
+    /// extended by it.
+    pub commit_delay_ms: u64,
 }
 
 impl Default for TimeoutConfig {
@@ -41,6 +45,7 @@ impl Default for TimeoutConfig {
             precommit_timeout_ms: 2000,
             timeout_delta_ms: 500,
             max_timeout_ms: 30_000,
+            commit_delay_ms: 0,
         }
     }
 }
@@ -99,7 +104,8 @@ pub struct BftSafetyState {
 
 pub struct BftEngine {
     pub public_key: Vec<u8>,
-    pub signing_key: common::crypto::SigningKey,
+    /// Local key or remote signer (`common::remote_signer`).
+    pub signing_key: common::remote_signer::ValidatorSigner,
 
     pub height: u64,
     pub round: u64,
@@ -159,12 +165,12 @@ impl BftEngine {
         public_key: Vec<u8>,
         validators: Vec<ValidatorInfo>,
         start_height: u64,
-        signing_key: crypto::SigningKey,
+        signing_key: impl Into<common::remote_signer::ValidatorSigner>,
     ) -> Self {
         let mut engine = Self {
             schedule_seed: [0; 32],
             public_key,
-            signing_key,
+            signing_key: signing_key.into(),
             height: start_height,
             round: 0,
             step: Step::Propose,
@@ -248,7 +254,21 @@ impl BftEngine {
             signature: vec![],
             voter: self.public_key.clone(),
         };
-        vote.signature = self.signing_key.sign(&vote.signing_bytes());
+        vote.signature = match self.signing_key.sign_consensus(&vote.signing_bytes()) {
+            Ok(signature) => signature,
+            Err(e) => {
+                // Not signed: the watermark stays, and the round goes on
+                // without our vote.
+                tracing::error!(
+                    "Could not sign {:?} at height={} round={}: {}",
+                    step,
+                    self.height,
+                    self.round,
+                    e
+                );
+                return None;
+            }
+        };
         self.last_signed = Some((self.height, self.round, step));
         Some(vote)
     }
@@ -434,7 +454,18 @@ impl BftEngine {
             proposer: self.public_key.clone(),
             valid_round,
         };
-        proposal.signature = self.signing_key.sign(&proposal.signing_bytes());
+        proposal.signature = match self.signing_key.sign_consensus(&proposal.signing_bytes()) {
+            Ok(signature) => signature,
+            Err(e) => {
+                tracing::error!(
+                    "Could not sign the proposal at height={} round={}: {}",
+                    self.height,
+                    self.round,
+                    e
+                );
+                return vec![];
+            }
+        };
         self.last_signed = Some((self.height, self.round, Step::Propose));
         // Our own first proposal of the round: always recorded as `New`.
         self.record_proposal(&proposal);
@@ -656,8 +687,12 @@ impl BftEngine {
         self.proposals_by_hash.clear();
         self.round_proposals.clear();
         // The new height needs its own propose timeout: if its round-0
-        // proposer is offline, this is what moves it to round 1.
+        // proposer is offline, this is what moves it to round 1. Its
+        // proposer first waits out the commit delay (the block time).
         self.start_timeout(Step::Propose);
+        if let Some(deadline) = self.current_timeout.as_mut() {
+            *deadline += Duration::from_millis(self.timeout_config.commit_delay_ms);
+        }
         events.push(BftEvent::NewRound(self.height, 0));
         events
     }
@@ -713,6 +748,11 @@ impl BftEngine {
     }
 
     /// Set the schedule seed of the chain tip the current height builds on.
+    /// Set the target block time (`TimeoutConfig::commit_delay_ms`).
+    pub fn set_commit_delay(&mut self, delay: Duration) {
+        self.timeout_config.commit_delay_ms = delay.as_millis() as u64;
+    }
+
     pub fn set_schedule_seed(&mut self, seed: Hash) {
         self.schedule_seed = seed;
     }
@@ -940,6 +980,7 @@ impl BftEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use common::crypto;
     use common::types::Header;
 
     fn make_block(slot: u64) -> Block {
@@ -1107,6 +1148,9 @@ mod tests {
     fn commit_schedules_the_next_heights_propose_timeout() {
         let (vals, infos) = validator_set(4, 100);
         let mut engine = engine_for(&vals, &infos, 0);
+        // The block time delays the next height's proposal, so it extends
+        // that height's round-0 propose timeout.
+        engine.set_commit_delay(Duration::from_secs(60));
         engine.start_round(0);
         let height = engine.height;
         let block = make_block(height - 1);
@@ -1129,7 +1173,12 @@ mod tests {
             (height + 1, 0, Step::Propose)
         );
         assert_eq!(engine.timeout_step, Some(Step::Propose));
-        assert!(engine.current_timeout.is_some());
+        let deadline = engine.current_timeout.unwrap();
+        let base = Duration::from_millis(engine.timeout_config.propose_timeout_ms);
+        assert!(deadline >= Instant::now() + base + Duration::from_secs(59));
+        // A round started any other way gets no delay.
+        engine.start_round(1);
+        assert!(engine.current_timeout.unwrap() < Instant::now() + Duration::from_secs(59));
     }
 
     #[test]
@@ -1137,6 +1186,7 @@ mod tests {
         let (vals, infos) = validator_set(4, 100);
         let mut engine = engine_for(&vals, &infos, 0);
         engine.timeout_config = TimeoutConfig {
+            commit_delay_ms: 0,
             propose_timeout_ms: 0,
             prevote_timeout_ms: 0,
             precommit_timeout_ms: 0,
