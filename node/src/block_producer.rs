@@ -319,12 +319,22 @@ impl BlockExecutor {
         });
         let mut fees = BlockFees::default();
         let mut native_tips: u128 = 0;
-        prevalidate_signatures(&block.extrinsics, chain_id);
+        let store = self.chain_store.clone();
+        let resolve = move |a: &[u8; 20]| crate::accounts::public_key(&store, a);
+        prevalidate_signatures(&block.extrinsics, chain_id, &resolve);
         for tx in &block.extrinsics {
             // Authenticate once, before any branch below trusts `tx.sender`.
-            if let Err(e) = common::validation::verify_tx_signature(tx, chain_id) {
+            if let Err(e) = common::validation::verify_tx_signature_with(tx, chain_id, &resolve) {
                 receipts.push(Self::failed_receipt(e.to_string()));
                 continue;
+            }
+            // The first transaction carrying the sender's key registers it,
+            // so later ones may omit it.
+            if !tx.public_key.is_empty() && resolve(&tx.sender).is_none() {
+                let slot = crate::accounts::public_key_slot(&tx.sender);
+                if !state_diffs.iter().any(|(k, _)| *k == slot) {
+                    state_diffs.push((slot, Some(tx.public_key.clone())));
+                }
             }
 
             let body = tx.payload.as_slice();
@@ -611,6 +621,8 @@ pub struct BlockProducer {
     /// Reveals left in this validator's seed chain (`seed_state`), set by
     /// the node from the state trie before each proposal.
     pub seed_remaining: u64,
+    /// Generation of that chain (`seed_state::rotate`).
+    pub seed_generation: u64,
 }
 
 impl BlockProducer {
@@ -636,6 +648,7 @@ impl BlockProducer {
             config,
             next_validators_hash: [0; 32],
             seed_remaining: 0,
+            seed_generation: 0,
         }
     }
 
@@ -768,7 +781,9 @@ impl BlockProducer {
         header.proposer = self.signing_key.public_key();
         // Hash-chain reveal: opens our committed seed and, mixed with the
         // parent's seed, seeds the next height's proposer schedule.
-        let reveal = self.signing_key.seed_reveal(self.seed_remaining)?;
+        let reveal = self
+            .signing_key
+            .seed_reveal(self.seed_generation, self.seed_remaining)?;
         header.seed_reveal = reveal.to_vec();
         header.seed =
             common::seed_reveal::next_seed(&parent.header.schedule_seed(), &header.seed_reveal);
@@ -810,9 +825,12 @@ impl BlockProducer {
     /// - Valid signature length
     fn pre_validate_transactions(&self, txns: Vec<Transaction>) -> Vec<Transaction> {
         let chain_id = self.block_executor.evm.chain_id();
+        let store = self.block_executor.chain_store.clone();
+        let resolve = move |a: &[u8; 20]| crate::accounts::public_key(&store, a);
         txns.into_iter()
             .filter(|tx| {
-                if let Err(e) = common::validation::verify_tx_signature(tx, chain_id) {
+                if let Err(e) = common::validation::verify_tx_signature_with(tx, chain_id, &resolve)
+                {
                     warn!(
                         "Dropping unauthenticated tx {}: {}",
                         hex::encode(tx.hash()),
@@ -875,6 +893,7 @@ pub fn validate_block(
     seed_commitment: &[u8; 32],
     chain_id: u64,
     max_gas_per_block: u64,
+    resolve_key: &(dyn Fn(&[u8; 20]) -> Option<Vec<u8>> + Sync),
 ) -> Result<(), String> {
     let header = &block.header;
     if header.slot != expected_slot {
@@ -931,7 +950,7 @@ pub fn validate_block(
             header.base_fee, expected_base_fee
         ));
     }
-    prevalidate_signatures(&block.extrinsics, chain_id);
+    prevalidate_signatures(&block.extrinsics, chain_id, resolve_key);
     let mut gas = 0u64;
     let mut hashes = std::collections::HashSet::with_capacity(block.extrinsics.len());
     for tx in &block.extrinsics {
@@ -949,7 +968,9 @@ pub fn validate_block(
             .ok_or("block exceeds the gas limit")?;
         tx.check_fee_rules(header.base_fee)
             .map_err(|e| format!("tx {}: {}", hex::encode(&tx.hash()[..8]), e))?;
-        common::validation::verify_tx_signature(tx, chain_id)
+        // Keys are resolved from committed state: a transaction may omit
+        // its key only once an earlier block registered it.
+        common::validation::verify_tx_signature_with(tx, chain_id, resolve_key)
             .map_err(|e| format!("tx {}: {}", hex::encode(&tx.hash()[..8]), e))?;
     }
     if header.gas_used != gas {
@@ -996,13 +1017,17 @@ pub fn block_gas(txs: &[Transaction]) -> u64 {
 /// Check every transaction's signature on all cores and remember the valid
 /// ones (common::validation's cache), so the sequential checks that follow
 /// are lookups. Signature checks dominate the cost of validating a full block.
-pub fn prevalidate_signatures(txs: &[Transaction], chain_id: u64) {
+pub fn prevalidate_signatures(
+    txs: &[Transaction],
+    chain_id: u64,
+    resolve: &(dyn Fn(&[u8; 20]) -> Option<Vec<u8>> + Sync),
+) {
     use rayon::prelude::*;
     if txs.len() < 16 {
         return;
     }
     txs.par_iter().for_each(|tx| {
-        let _ = common::validation::verify_tx_signature(tx, chain_id);
+        let _ = common::validation::verify_tx_signature_with(tx, chain_id, resolve);
     });
 }
 
@@ -1238,6 +1263,54 @@ mod tests {
         );
     }
 
+    /// A sender's first keyed transaction registers its public key; later
+    /// ones may omit it. A key-less transaction from an account with no
+    /// registered key is unauthenticated, and so is one in the same block
+    /// as the registration (keys are resolved from committed state).
+    #[test]
+    fn first_tx_registers_the_key_and_later_ones_omit_it() {
+        let evm = EvmExecutor::with_store(Arc::new(InMemoryStore::default()), 1);
+        let chain_store = Arc::new(ChainStore::new(Arc::new(MemDb::new())));
+        let mut executor = BlockExecutor::new(evm, chain_store.clone());
+        let key = common::crypto::SigningKey::from_seed([31u8; 32]);
+        let sender = fund(&chain_store, &key);
+        let transfer = |nonce: u64, keyless: bool| {
+            let mut tx = Transaction::simple_transfer([0; 20], [9; 20], 1, nonce, 1);
+            tx.max_priority_fee_per_gas = 1_000_000_000;
+            if keyless {
+                tx.sign_without_key(&key);
+            } else {
+                tx.sign_with(&key);
+            }
+            tx
+        };
+        let resolve = |a: &[u8; 20]| crate::accounts::public_key(&chain_store, a);
+
+        assert!(
+            common::validation::verify_tx_signature_with(&transfer(0, true), 1, &resolve).is_err()
+        );
+        let block = Block::new(
+            Header::new([0; 32], 1),
+            vec![transfer(0, false), transfer(1, true)],
+        );
+        let receipts = executor.execute_and_commit(&block).unwrap();
+        assert!(receipts[0].success, "{:?}", receipts[0].revert_reason);
+        assert!(!receipts[1].success, "key not committed yet");
+        assert_eq!(
+            crate::accounts::public_key(&chain_store, &sender),
+            Some(key.public_key())
+        );
+
+        let keyless = transfer(1, true);
+        assert!(keyless.public_key.is_empty());
+        assert!(common::validation::verify_tx_signature_with(&keyless, 1, &resolve).is_ok());
+        let receipts = executor
+            .execute_and_commit(&Block::new(Header::new([0; 32], 2), vec![keyless]))
+            .unwrap();
+        assert!(receipts[0].success, "{:?}", receipts[0].revert_reason);
+        assert_eq!(crate::accounts::load(&chain_store, &sender).1, 2);
+    }
+
     /// A tx that cannot pay the block's base fee, or whose gas limit does not
     /// cover its payload, makes the block invalid.
     #[test]
@@ -1354,6 +1427,7 @@ mod tests {
             &test_anchor(),
             1,
             30_000_000,
+            &|_| None,
         );
         assert!(ok.is_ok(), "{:?}", ok);
 
@@ -1366,7 +1440,8 @@ mod tests {
             &[8u8; 32],
             &test_anchor(),
             1,
-            30_000_000
+            30_000_000,
+            &|_| None
         )
         .is_err());
 
@@ -1379,7 +1454,8 @@ mod tests {
             &TEST_ROOT,
             &test_anchor(),
             1,
-            30_000_000
+            30_000_000,
+            &|_| None
         )
         .is_err());
         assert!(validate_block(
@@ -1390,7 +1466,8 @@ mod tests {
             &TEST_ROOT,
             &test_anchor(),
             2,
-            30_000_000
+            30_000_000,
+            &|_| None
         )
         .is_err());
         let mut extra = block.clone();
@@ -1403,7 +1480,8 @@ mod tests {
             &TEST_ROOT,
             &test_anchor(),
             1,
-            30_000_000
+            30_000_000,
+            &|_| None
         )
         .is_err());
     }
@@ -1424,7 +1502,8 @@ mod tests {
             &TEST_ROOT,
             &test_anchor(),
             1,
-            30_000_000
+            30_000_000,
+            &|_| None
         )
         .is_ok());
 
@@ -1443,6 +1522,7 @@ mod tests {
             &test_anchor(),
             1,
             30_000_000,
+            &|_| None,
         )
         .expect_err("duplicate tx must be rejected");
         assert!(err.contains("more than once"), "{}", err);
@@ -1468,7 +1548,8 @@ mod tests {
             &TEST_ROOT,
             &test_anchor(),
             1,
-            30_000_000
+            30_000_000,
+            &|_| None
         )
         .is_ok());
         assert_ne!(block.header.schedule_seed(), parent.header.schedule_seed());
@@ -1485,6 +1566,7 @@ mod tests {
                 &test_anchor(),
                 1,
                 30_000_000,
+                &|_| None,
             )
         };
         let mut missing = block.clone();
@@ -1530,7 +1612,8 @@ mod tests {
             &TEST_ROOT,
             &test_anchor(),
             1,
-            30_000_000
+            30_000_000,
+            &|_| None
         )
         .is_ok());
 
@@ -1550,6 +1633,7 @@ mod tests {
             &test_anchor(),
             1,
             30_000_000,
+            &|_| None,
         )
         .expect_err("far-future timestamp");
         assert!(err.contains("ahead"), "{}", err);
@@ -1569,6 +1653,7 @@ mod tests {
             &test_anchor(),
             1,
             30_000_000,
+            &|_| None,
         )
         .expect_err("timestamp before the parent");
         assert!(err.contains("before the parent"), "{}", err);
@@ -1767,6 +1852,7 @@ mod tests {
             &anchor_of([9u8; 32]),
             1,
             30_000_000,
+            &|_| None,
         )
         .unwrap_err();
         assert!(err.contains("Invalid signature"), "{}", err);
@@ -1798,6 +1884,7 @@ mod tests {
             &anchor_of([9u8; 32]),
             1,
             30_000_000,
+            &|_| None,
         )
         .unwrap_err();
         assert!(err.contains("over the"), "{}", err);

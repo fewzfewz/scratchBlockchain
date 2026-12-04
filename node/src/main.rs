@@ -119,6 +119,12 @@ enum Commands {
             default_value_t = common::seed_reveal::DEFAULT_CHAIN_LEN
         )]
         chain_length: u64,
+        #[arg(
+            long,
+            help = "Seed chain generation (0 at registration, +1 per rotate_seed_commitment)",
+            default_value_t = 0
+        )]
+        generation: u64,
     },
 
     /// Submit a transaction to the node
@@ -320,6 +326,10 @@ struct Node {
     tx_pool: Arc<TxPool>,
     /// This validator's key, used to sign double-sign evidence transactions.
     evidence_key: common::crypto::SigningKey,
+    /// The validator key when it is held locally (not a remote signer).
+    local_validator_key: Option<common::crypto::SigningKey>,
+    /// Highest seed chain generation we submitted a rotation to.
+    seed_rotation_submitted: tokio::sync::Mutex<u64>,
     /// Validators whose double signing we already reported on chain.
     reported_equivocators: std::collections::HashSet<Vec<u8>>,
     /// (height, block hash) of proposals that passed validation. The
@@ -695,9 +705,14 @@ impl Node {
             validators.iter().map(|v| v.public_key.clone()).collect();
         let pool_accounts = chain_store.clone();
         let tx_pool = Arc::new(
-            TxPool::new(mempool_config, validator_pubkeys).with_account_reader(Arc::new(
-                move |addr: &[u8; 20]| node::accounts::load(&pool_accounts, addr),
-            )),
+            TxPool::new(mempool_config, validator_pubkeys)
+                .with_account_reader(Arc::new({
+                    let store = pool_accounts.clone();
+                    move |addr: &[u8; 20]| node::accounts::load(&store, addr)
+                }))
+                .with_key_resolver(Arc::new(move |addr: &[u8; 20]| {
+                    node::accounts::public_key(&pool_accounts, addr)
+                })),
         );
 
         // ================================================================
@@ -823,6 +838,15 @@ impl Node {
 
         // Spawn network task
         tokio::spawn(network.run());
+        // Gossiped transactions may omit a registered public key.
+        {
+            let store = chain_store.clone();
+            network_cmd_sender
+                .send(NetworkCommand::SetKeyLookup(network::KeyLookupHandle(
+                    Arc::new(move |a: &[u8; 20]| node::accounts::public_key(&store, a)),
+                )))
+                .await?;
+        }
         // Compact blocks from gossip are rebuilt from our mempool.
         {
             let pool = tx_pool.clone();
@@ -951,6 +975,7 @@ impl Node {
         // Signs evidence transactions. With a remote signer the validator
         // key is not here, so evidence uses a separate local key (its
         // account needs a little balance for fees).
+        let local_validator_key = signing_key.local_key().cloned();
         let evidence_key = {
             let key = match signing_key.local_key() {
                 Some(key) => key.clone(),
@@ -980,6 +1005,8 @@ impl Node {
             block_producer,
             tx_pool,
             evidence_key,
+            local_validator_key,
+            seed_rotation_submitted: tokio::sync::Mutex::new(0),
             reported_equivocators: std::collections::HashSet::new(),
             validated_proposals: std::collections::HashSet::new(),
             slashing_tracker,
@@ -1221,11 +1248,9 @@ impl Node {
                     match node::seed_state::get(&self.state_trie, &producer.public_key()).await {
                         Ok(Some(state)) if state.remaining > 0 => {
                             producer.seed_remaining = state.remaining;
-                            if state.remaining < 10_000 {
-                                warn!(
-                                    "🎲 Only {} seed reveals left: register a new seed chain",
-                                    state.remaining
-                                );
+                            producer.seed_generation = state.generation;
+                            if state.remaining <= node::seed_state::ROTATE_WINDOW {
+                                self.rotate_seed_chain(&state).await;
                             }
                         }
                         Ok(_) => {
@@ -1579,6 +1604,7 @@ impl Node {
             seed_commitment,
             self.chain_id,
             self.max_gas_per_block,
+            &|a: &[u8; 20]| node::accounts::public_key(&self.chain_store, a),
         )
     }
 
@@ -2462,8 +2488,23 @@ impl Node {
         offender: &[u8],
         height: u64,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let address =
-            common::crypto::derive_address_from_public_key(&self.evidence_key.public_key());
+        self.submit_own_tx(&self.evidence_key, action).await?;
+        warn!(
+            "⚔️ Submitted equivocation evidence against {} at height {}",
+            hex::encode(&offender[..offender.len().min(8)]),
+            height
+        );
+        Ok(())
+    }
+
+    /// Sign `action` as a transaction from `key` (next free nonce) and
+    /// submit it to our pool and the network.
+    async fn submit_own_tx(
+        &self,
+        key: &common::crypto::SigningKey,
+        action: serde_json::Value,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let address = common::crypto::derive_address_from_public_key(&key.public_key());
         let (_, onchain) = node::accounts::load(&self.chain_store, &address);
         let pending = self
             .tx_pool
@@ -2486,17 +2527,71 @@ impl Node {
             to: None,
             value: 0,
         };
-        tx.sign_with(&self.evidence_key);
+        // Once the key is registered on-chain, leave it out (smaller tx).
+        if node::accounts::public_key(&self.chain_store, &address).is_some() {
+            tx.sign_without_key(key);
+        } else {
+            tx.sign_with(key);
+        }
         self.tx_pool.add_transaction(tx.clone())?;
         self.network_cmd_sender
             .send(NetworkCommand::BroadcastTransaction(tx))
             .await?;
-        warn!(
-            "⚔️ Submitted equivocation evidence against {} at height {}",
-            hex::encode(&offender[..offender.len().min(8)]),
-            height
-        );
         Ok(())
+    }
+
+    /// Replace our nearly used-up seed chain with the next generation
+    /// (`seed_state::rotate`). With a local key the node submits the
+    /// `rotate_seed_commitment` transaction itself, once per generation;
+    /// with a remote signer it tells the operator how to.
+    async fn rotate_seed_chain(&self, state: &node::seed_state::RevealState) {
+        let generation = state.generation + 1;
+        let Some(key) = self.local_validator_key.clone() else {
+            if state.remaining.is_multiple_of(1_000) || state.remaining < 1_000 {
+                warn!(
+                    "🎲 {} seed reveals left. Run `node key-info --key <validator key> --generation {}` \
+                     and submit {{\"action\":\"rotate_seed_commitment\",\"seed_commitment\":…,\"seed_chain_length\":…}} from the validator key",
+                    state.remaining, generation
+                );
+            }
+            return;
+        };
+        {
+            let mut submitted = self.seed_rotation_submitted.lock().await;
+            if *submitted >= generation {
+                return;
+            }
+            *submitted = generation;
+        }
+        let seed = *key.seed();
+        let length = common::seed_reveal::DEFAULT_CHAIN_LEN;
+        let anchor = match tokio::task::spawn_blocking(move || {
+            common::seed_reveal::RevealChain::for_generation(&seed, generation, length).anchor()
+        })
+        .await
+        {
+            Ok(anchor) => anchor,
+            Err(e) => {
+                warn!("Cannot build the next seed chain: {}", e);
+                *self.seed_rotation_submitted.lock().await = generation - 1;
+                return;
+            }
+        };
+        let action = serde_json::json!({
+            "action": "rotate_seed_commitment",
+            "seed_commitment": hex::encode(anchor),
+            "seed_chain_length": length,
+        });
+        match self.submit_own_tx(&key, action).await {
+            Ok(()) => info!(
+                "🎲 {} seed reveals left: submitted rotation to generation {}",
+                state.remaining, generation
+            ),
+            Err(e) => {
+                warn!("Cannot submit the seed chain rotation: {}", e);
+                *self.seed_rotation_submitted.lock().await = generation - 1;
+            }
+        }
     }
 
     /// Persist BFT safety state (`node::bft_persist`) before a vote or
@@ -2727,7 +2822,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
         }
 
-        Commands::KeyInfo { key, chain_length } => {
+        Commands::KeyInfo {
+            key,
+            chain_length,
+            generation,
+        } => {
             let text = fs::read_to_string(&key)?;
             let json: serde_json::Value = serde_json::from_str(&text)?;
             let secret = json["secret_key"]
@@ -2736,7 +2835,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let signing_key = SigningKey::from_bytes(&hex::decode(secret.trim())?)
                 .map_err(|e| format!("bad key: {}", e))?;
             let public_key = signing_key.public_key();
-            let chain = common::seed_reveal::RevealChain::for_key(signing_key.seed(), chain_length);
+            let chain = common::seed_reveal::RevealChain::for_generation(
+                signing_key.seed(),
+                generation,
+                chain_length,
+            );
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
@@ -2747,6 +2850,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "public_key": hex::encode(&public_key),
                     "seed_commitment": hex::encode(chain.anchor()),
                     "seed_chain_length": chain_length,
+                    "generation": generation,
                 }))?
             );
         }

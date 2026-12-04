@@ -12,13 +12,22 @@ use common::types::{Block, Transaction};
 const MAX_PAYLOAD_BYTES: usize = 60 * 1024;
 
 pub fn transaction(tx: &Transaction) -> Result<(), String> {
+    transaction_with(tx, &|_| None)
+}
+
+/// `transaction`, resolving an omitted public key through `resolve` (the
+/// node's committed state).
+pub fn transaction_with(
+    tx: &Transaction,
+    resolve: &(dyn Fn(&[u8; 20]) -> Option<Vec<u8>> + Sync),
+) -> Result<(), String> {
     if tx.payload.len() > MAX_PAYLOAD_BYTES {
         return Err("payload too large".into());
     }
     // The chain ID itself is checked by the node; the signature over it is
     // checked here.
     let chain_id = tx.chain_id.ok_or("missing chain_id")?;
-    common::validation::verify_tx_signature(tx, chain_id)
+    common::validation::verify_tx_signature_with(tx, chain_id, resolve)
         .map(|_| ())
         .map_err(|e| e.to_string())
 }
@@ -27,7 +36,15 @@ pub fn transaction(tx: &Transaction) -> Result<(), String> {
 /// whose precommits are validly signed for this block, and only
 /// authenticated transactions. (Whether the signers hold +2/3 of the stake
 /// needs the validator set and is checked by the node during sync.)
-pub fn block(block: &Block) -> Result<(), String> {
+///
+/// Certificate votes name validators by address; `validator_key` resolves
+/// them (the network's view of the validator set). Votes it cannot resolve
+/// are left to the node; at least one must resolve and every resolved one
+/// must be valid.
+pub fn block(
+    block: &Block,
+    validator_key: &dyn Fn(&[u8; 20]) -> Option<Vec<u8>>,
+) -> Result<(), String> {
     let cert = block
         .commit
         .as_ref()
@@ -39,15 +56,32 @@ pub fn block(block: &Block) -> Result<(), String> {
     if cert.precommits.is_empty() {
         return Err("empty commit certificate".into());
     }
+    let mut verified = 0usize;
     for vote in &cert.precommits {
         if vote.step != Step::Precommit
             || vote.block_hash != Some(hash)
             || vote.height != cert.height
             || vote.round != cert.round
-            || !vote.verify_signature()
         {
             return Err("invalid precommit in commit certificate".into());
         }
+        let key = if vote.voter.len() == 20 {
+            validator_key(&common::consensus_types::voter_address(&vote.voter))
+        } else {
+            Some(vote.voter.clone())
+        };
+        let Some(key) = key else { continue };
+        let full = common::consensus_types::Vote {
+            voter: key,
+            ..vote.clone()
+        };
+        if !full.verify_signature() {
+            return Err("invalid precommit in commit certificate".into());
+        }
+        verified += 1;
+    }
+    if verified == 0 {
+        return Err("no precommit from a known validator".into());
     }
     block.extrinsics.iter().try_for_each(transaction)
 }
@@ -136,7 +170,7 @@ mod tests {
     fn blocks_need_a_signed_certificate() {
         let key = SigningKey::generate();
         let mut b = Block::new(Header::new([0; 32], 4), vec![]);
-        assert!(block(&b).is_err(), "no certificate");
+        assert!(block(&b, &|_| None).is_err(), "no certificate");
 
         let hash = b.hash();
         b.commit = Some(CommitCertificate {
@@ -145,11 +179,20 @@ mod tests {
             block_hash: hash,
             precommits: vec![signed_vote(&key, hash, 5)],
         });
-        assert!(block(&b).is_ok());
+        assert!(block(&b, &|_| None).is_ok());
+
+        // Off the wire, votes name validators by address: they need the
+        // validator set to resolve.
+        let decoded: Block = common::wire::decode(&common::wire::encode(&b).unwrap()).unwrap();
+        assert!(block(&decoded, &|_| None).is_err(), "no known signer");
+        let pk = key.public_key();
+        let addr = common::crypto::derive_address_from_public_key(&pk);
+        let known = move |a: &[u8; 20]| (*a == addr).then(|| pk.clone());
+        assert!(block(&decoded, &known).is_ok());
 
         let mut wrong = b.clone();
         wrong.header.slot = 9; // certificate no longer matches the block
-        assert!(block(&wrong).is_err());
+        assert!(block(&wrong, &|_| None).is_err());
     }
 
     /// Deterministic xorshift, so failures reproduce.
@@ -172,8 +215,23 @@ mod tests {
         if let Ok(m) = common::wire::decode::<crate::TransactionMessage>(bytes) {
             let _ = transaction(&m.transaction);
         }
+        if let Ok(m) = common::wire::decode::<crate::TransactionBatch>(bytes) {
+            for tx in &m.transactions {
+                let _ = transaction(tx);
+            }
+        }
         if let Ok(m) = common::wire::decode::<crate::BlockMessage>(bytes) {
-            let _ = block(&m.block);
+            let _ = block(&m.block, &|_| None);
+        }
+        if let Ok(m) = common::wire::decode::<crate::compact::CompactBlockMessage>(bytes) {
+            let _ = m.block.hashes_match_header();
+            let _ = block(&m.block.shell(), &|_| None);
+        }
+        if let Ok(crate::compact::ConsensusGossip::Proposal(p)) =
+            common::wire::decode::<crate::compact::ConsensusGossip>(bytes)
+        {
+            let _ = p.block.hashes_match_header();
+            let _ = consensus_message(&ConsensusMessage::Proposal(p.with_block(p.block.shell())));
         }
         if let Ok(m) = common::wire::decode::<ConsensusMessage>(bytes) {
             let _ = consensus_message(&m);
@@ -196,7 +254,14 @@ mod tests {
             precommits: vec![signed_vote(&key, hash, 5)],
         });
         let seeds: Vec<Vec<u8>> = vec![
-            common::wire::encode(&crate::TransactionMessage { transaction: tx }).unwrap(),
+            common::wire::encode(&crate::TransactionMessage {
+                transaction: tx.clone(),
+            })
+            .unwrap(),
+            common::wire::encode(&crate::TransactionBatch {
+                transactions: vec![tx.clone(), tx],
+            })
+            .unwrap(),
             common::wire::encode(&crate::BlockMessage { block: b }).unwrap(),
             common::wire::encode(&ConsensusMessage::Vote(signed_vote(&key, hash, 5))).unwrap(),
         ];

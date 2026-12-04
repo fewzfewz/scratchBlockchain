@@ -113,7 +113,13 @@ impl RevealChain {
 
     /// For a validator key: generation 0 of its secret.
     pub fn for_key(key_seed: &[u8; 32], len: u64) -> Self {
-        Self::new(chain_secret(key_seed, 0), len)
+        Self::for_generation(key_seed, 0, len)
+    }
+
+    /// A validator key's chain of `generation` (each rotation moves to the
+    /// next one, so no reveal of an old chain says anything about a new one).
+    pub fn for_generation(key_seed: &[u8; 32], generation: u64, len: u64) -> Self {
+        Self::new(chain_secret(key_seed, generation), len)
     }
 
     /// `stepⁿ(secret)`, what is registered.
@@ -150,22 +156,41 @@ impl RevealChain {
 /// that long (`RevealChain::reveal` depends on the secret, not the length).
 #[derive(Default)]
 pub struct RevealCache {
-    chain: std::sync::Mutex<Option<RevealChain>>,
+    chain: std::sync::Mutex<Option<(u64, RevealChain)>>,
 }
 
 impl RevealCache {
-    pub fn reveal(&self, key_seed: &[u8; 32], remaining: u64) -> Option<Hash> {
+    /// The reveal of `generation`'s chain with `remaining` reveals left.
+    pub fn reveal(&self, key_seed: &[u8; 32], generation: u64, remaining: u64) -> Option<Hash> {
         let mut guard = self.chain.lock().unwrap_or_else(|p| p.into_inner());
-        if guard.as_ref().is_none_or(|c| c.len() < remaining) {
-            *guard = Some(RevealChain::for_key(key_seed, remaining));
+        if guard
+            .as_ref()
+            .is_none_or(|(g, c)| *g != generation || c.len() < remaining)
+        {
+            *guard = Some((
+                generation,
+                RevealChain::for_generation(key_seed, generation, remaining),
+            ));
         }
-        guard.as_ref()?.reveal(remaining)
+        guard.as_ref()?.1.reveal(remaining)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn generations_are_unrelated_chains() {
+        let seed = [4u8; 32];
+        let g0 = RevealChain::for_generation(&seed, 0, 50);
+        let g1 = RevealChain::for_generation(&seed, 1, 50);
+        assert_ne!(g0.anchor(), g1.anchor());
+        let cache = RevealCache::default();
+        assert_eq!(cache.reveal(&seed, 0, 40), g0.reveal(40));
+        assert_eq!(cache.reveal(&seed, 1, 50), g1.reveal(50));
+        assert!(verify(&g1.anchor(), &cache.reveal(&seed, 1, 50).unwrap()));
+    }
 
     #[test]
     fn reveals_open_the_previous_commitment_in_turn() {
@@ -215,13 +240,13 @@ mod tests {
         let registered = RevealChain::for_key(&[5u8; 32], 500);
         let cache = RevealCache::default();
         // Built from the first `remaining` asked for, shorter than 500.
-        assert_eq!(cache.reveal(&[5u8; 32], 300), registered.reveal(300));
-        assert_eq!(cache.reveal(&[5u8; 32], 299), registered.reveal(299));
+        assert_eq!(cache.reveal(&[5u8; 32], 0, 300), registered.reveal(300));
+        assert_eq!(cache.reveal(&[5u8; 32], 0, 299), registered.reveal(299));
         // A larger value rebuilds rather than failing.
-        assert_eq!(cache.reveal(&[5u8; 32], 500), registered.reveal(500));
+        assert_eq!(cache.reveal(&[5u8; 32], 0, 500), registered.reveal(500));
         assert!(verify(
             &registered.anchor(),
-            &cache.reveal(&[5u8; 32], 500).unwrap()
+            &cache.reveal(&[5u8; 32], 0, 500).unwrap()
         ));
     }
 

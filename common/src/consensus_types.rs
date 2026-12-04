@@ -13,7 +13,7 @@ pub const VOTE_DOMAIN: &[u8] = b"NEBULA_VOTE_V2";
 ///
 /// Proposal V3 also signs `valid_round` (Tendermint's POL round).
 pub const PROPOSAL_DOMAIN: &[u8] = b"NEBULA_PROPOSAL_V3";
-pub const COMMIT_DOMAIN: &[u8] = b"NEBULA_COMMIT_V1";
+pub const COMMIT_DOMAIN: &[u8] = b"NEBULA_COMMIT_V2";
 pub const VALIDATOR_SET_DOMAIN: &[u8] = b"NEBULA_VALSET_V1";
 
 static CONSENSUS_CHAIN_ID: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
@@ -280,7 +280,18 @@ impl ProposalEquivocationEvidence {
 /// Proof that a block was finalized: the +2/3 precommits for it from one round.
 /// Stored with every finalized block, so a syncing node can check finality
 /// itself instead of trusting the peer (or a single proposer signature).
+///
+/// **Wire form** (`CommitWire`): the height, round and block hash once, then
+/// one (validator address, signature) pair per precommit. Every precommit
+/// in a certificate is for the same height, round and block, and the
+/// validator's 1,952-byte ML-DSA key is known from the validator set, so
+/// neither is repeated. That saves about 37% of each vote.
+///
+/// Decoded precommits therefore carry the 20-byte validator *address* in
+/// `voter`. Locally built ones may carry the full key. `verify` accepts
+/// both, resolving addresses through the validator set it is given.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "CommitWire", into = "CommitWire")]
 pub struct CommitCertificate {
     pub height: u64,
     pub round: u64,
@@ -288,20 +299,92 @@ pub struct CommitCertificate {
     pub precommits: Vec<Vote>,
 }
 
+/// One precommit of a certificate on the wire.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitSig {
+    /// The validator's address (`derive_address_from_public_key`).
+    #[serde(with = "serde_bytes")]
+    pub validator: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    pub signature: Vec<u8>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct CommitWire {
+    height: u64,
+    round: u64,
+    block_hash: Hash,
+    signers: Vec<CommitSig>,
+}
+
+/// The validator address a vote's `voter` names: itself if it is already an
+/// address, else derived from the public key.
+pub fn voter_address(voter: &[u8]) -> [u8; 20] {
+    if voter.len() == 20 {
+        let mut a = [0u8; 20];
+        a.copy_from_slice(voter);
+        a
+    } else {
+        crate::crypto::derive_address_from_public_key(voter)
+    }
+}
+
+impl From<CommitWire> for CommitCertificate {
+    fn from(w: CommitWire) -> Self {
+        let precommits = w
+            .signers
+            .into_iter()
+            .map(|s| Vote {
+                height: w.height,
+                round: w.round,
+                step: Step::Precommit,
+                block_hash: Some(w.block_hash),
+                signature: s.signature,
+                voter: s.validator,
+            })
+            .collect();
+        Self {
+            height: w.height,
+            round: w.round,
+            block_hash: w.block_hash,
+            precommits,
+        }
+    }
+}
+
+impl From<CommitCertificate> for CommitWire {
+    fn from(c: CommitCertificate) -> Self {
+        Self {
+            height: c.height,
+            round: c.round,
+            block_hash: c.block_hash,
+            signers: c
+                .precommits
+                .into_iter()
+                .map(|v| CommitSig {
+                    validator: voter_address(&v.voter).to_vec(),
+                    signature: v.signature,
+                })
+                .collect(),
+        }
+    }
+}
+
 impl CommitCertificate {
     /// Canonical hash of the certificate, as committed to by the next block's
     /// `header.last_commit_hash`. Covers every vote, signature included.
+    ///
+    /// Defined over the wire form (validator addresses), so a certificate
+    /// hashes the same whether its votes carry keys or addresses.
     pub fn hash(&self) -> Hash {
-        let mut bytes = Vec::with_capacity(64 + self.precommits.len() * 200);
+        let mut bytes = Vec::with_capacity(64 + self.precommits.len() * 3400);
         bytes.extend_from_slice(COMMIT_DOMAIN);
         bytes.extend_from_slice(&self.height.to_le_bytes());
         bytes.extend_from_slice(&self.round.to_le_bytes());
         bytes.extend_from_slice(&self.block_hash);
         bytes.extend_from_slice(&(self.precommits.len() as u64).to_le_bytes());
         for vote in &self.precommits {
-            let signed = vote.signing_bytes();
-            bytes.extend_from_slice(&(signed.len() as u64).to_le_bytes());
-            bytes.extend_from_slice(&signed);
+            bytes.extend_from_slice(&voter_address(&vote.voter));
             bytes.extend_from_slice(&(vote.signature.len() as u64).to_le_bytes());
             bytes.extend_from_slice(&vote.signature);
         }
@@ -326,6 +409,10 @@ impl CommitCertificate {
         let mut seen = HashSet::new();
         let mut signed_stake = 0u128;
         let mut signers = Vec::new();
+        let addresses: Vec<[u8; 20]> = validators
+            .iter()
+            .map(|v| crate::crypto::derive_address_from_public_key(&v.public_key))
+            .collect();
         for vote in &self.precommits {
             if vote.height != height
                 || vote.round != self.round
@@ -334,20 +421,28 @@ impl CommitCertificate {
             {
                 return Err("Commit certificate contains a mismatched vote".into());
             }
+            let address = voter_address(&vote.voter);
             let Some(validator) = validators
                 .iter()
-                .find(|v| v.public_key == vote.voter && !v.slashed)
+                .zip(&addresses)
+                .find(|(v, a)| **a == address && !v.slashed)
+                .map(|(v, _)| v)
             else {
                 continue; // not in this validator set: carries no weight
             };
-            if !seen.insert(vote.voter.clone()) {
+            if !seen.insert(address) {
                 return Err("Commit certificate counts a validator twice".into());
             }
-            if !vote.verify_signature() {
+            // The vote was signed with the full key as `voter`.
+            let full = Vote {
+                voter: validator.public_key.clone(),
+                ..vote.clone()
+            };
+            if !full.verify_signature() {
                 return Err("Commit certificate has an invalid signature".into());
             }
             signed_stake = signed_stake.saturating_add(validator.stake);
-            signers.push(vote.voter.clone());
+            signers.push(validator.public_key.clone());
         }
         if !is_quorum(signed_stake, total) {
             return Err(format!(
@@ -393,7 +488,7 @@ pub enum ConsensusMessage {
 /// Information about a participating validator
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ValidatorInfo {
-    /// Ed25519 public key (32 bytes)
+    /// ML-DSA-65 public key (1,952 bytes)
     #[serde(with = "serde_bytes")]
     pub public_key: Vec<u8>,
     /// Staked amount (higher stake = more voting power)
@@ -505,5 +600,71 @@ mod proposer_tests {
         // 8 equal validators: a different parent changes the pick ~7/8 of the time.
         assert!(differs > 140, "only {differs}/200 picks changed");
         assert_eq!(pick([1; 32], 5), pick([1; 32], 5), "deterministic");
+    }
+}
+
+#[cfg(test)]
+mod commit_wire_tests {
+    use super::*;
+    use crate::crypto::SigningKey;
+
+    fn precommit(key: &SigningKey, hash: Hash) -> Vote {
+        let mut v = Vote {
+            height: 9,
+            round: 1,
+            step: Step::Precommit,
+            block_hash: Some(hash),
+            signature: vec![],
+            voter: key.public_key(),
+        };
+        v.signature = key.sign(&v.signing_bytes());
+        v
+    }
+
+    #[test]
+    fn compact_certificates_verify_and_hash_the_same() {
+        // Process-wide; other tests set it too.
+        let _ = set_consensus_chain_id(1);
+        let keys: Vec<SigningKey> = (1..=4u8).map(|i| SigningKey::from_seed([i; 32])).collect();
+        let set: Vec<ValidatorInfo> = keys
+            .iter()
+            .map(|k| ValidatorInfo {
+                public_key: k.public_key(),
+                stake: 10,
+                slashed: false,
+            })
+            .collect();
+        let hash = [3u8; 32];
+        let cert = CommitCertificate {
+            height: 9,
+            round: 1,
+            block_hash: hash,
+            precommits: keys[..3].iter().map(|k| precommit(k, hash)).collect(),
+        };
+        let bytes = crate::wire::encode(&cert).unwrap();
+        let full_votes: usize = cert.precommits.iter().map(crate::wire::encoded_len).sum();
+        assert!(
+            bytes.len() * 10 < full_votes * 7,
+            "{} vs {}",
+            bytes.len(),
+            full_votes
+        );
+
+        let decoded: CommitCertificate = crate::wire::decode(&bytes).unwrap();
+        assert!(decoded.precommits.iter().all(|v| v.voter.len() == 20));
+        assert_eq!(decoded.hash(), cert.hash());
+        let signers = decoded.verify(&hash, 9, &set).unwrap();
+        assert_eq!(signers, cert.verify(&hash, 9, &set).unwrap());
+        assert_eq!(signers[0], keys[0].public_key());
+
+        // A signature moved to another validator's address fails.
+        let mut swapped = decoded.clone();
+        swapped.precommits[0].voter = swapped.precommits[1].voter.clone();
+        swapped.precommits[1].voter = voter_address(&keys[0].public_key()).to_vec();
+        assert!(swapped.verify(&hash, 9, &set).is_err());
+        // Counting one validator twice (once by key, once by address) fails.
+        let mut twice = decoded;
+        twice.precommits.push(cert.precommits[0].clone());
+        assert!(twice.verify(&hash, 9, &set).is_err());
     }
 }

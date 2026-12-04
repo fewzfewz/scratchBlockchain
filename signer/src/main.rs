@@ -79,8 +79,9 @@ struct Signer {
     state_path: PathBuf,
     last: Option<Watermark>,
     reveals: common::seed_reveal::RevealCache,
-    /// Lowest `remaining` a reveal was served for since start.
-    lowest_reveal: Option<u64>,
+    /// Newest chain generation and lowest `remaining` a reveal was served
+    /// for since start.
+    lowest_reveal: Option<(u64, u64)>,
 }
 
 fn load_key(path: &Path) -> Result<SigningKey, String> {
@@ -140,29 +141,48 @@ impl Signer {
                 Ok(self.key.sign(&header.hash()))
             }
             "seed_reveal" => {
-                let remaining = u64::from_le_bytes(
-                    data.as_slice()
-                        .try_into()
-                        .map_err(|_| "seed_reveal takes a u64")?,
-                );
-                // Reveals are made in decreasing `remaining` order. Serving a
+                let u64_at = |i: usize| {
+                    data.get(i..i + 8)
+                        .and_then(|b| b.try_into().ok())
+                        .map(u64::from_le_bytes)
+                };
+                let (generation, remaining) = match data.len() {
+                    8 => (0, u64_at(0)),
+                    16 => (u64_at(0).unwrap_or(0), u64_at(8)),
+                    _ => (0, None),
+                };
+                let remaining =
+                    remaining.ok_or("seed_reveal takes remaining, or generation and remaining")?;
+                // Reveals are made in decreasing `remaining` order within a
+                // generation, and generations only move forward. Serving a
                 // much lower one would disclose every reveal above it, and
                 // with them this validator's future schedule contributions.
-                if let Some(lowest) = self.lowest_reveal {
-                    if remaining.saturating_add(1) < lowest {
+                match self.lowest_reveal {
+                    Some((g, _)) if generation < g => {
+                        return Err(format!(
+                            "seed chain generation {} was replaced by {}",
+                            generation, g
+                        ));
+                    }
+                    Some((g, lowest))
+                        if generation == g && remaining.saturating_add(1) < lowest =>
+                    {
                         return Err(format!(
                             "reveal {} is ahead of the next one due ({})",
                             remaining,
                             lowest - 1
                         ));
                     }
+                    _ => {}
                 }
                 let reveal = self
                     .reveals
-                    .reveal(self.key.seed(), remaining)
+                    .reveal(self.key.seed(), generation, remaining)
                     .ok_or("no reveals left")?;
-                self.lowest_reveal =
-                    Some(self.lowest_reveal.map_or(remaining, |l| l.min(remaining)));
+                self.lowest_reveal = Some(match self.lowest_reveal {
+                    Some((g, lowest)) if g == generation => (g, lowest.min(remaining)),
+                    _ => (generation, remaining),
+                });
                 Ok(reveal.to_vec())
             }
             other => Err(format!("unknown op {}", other)),
@@ -426,12 +446,30 @@ mod tests {
 
         // Reveals match a local chain, in decreasing order only.
         let chain = common::seed_reveal::RevealChain::for_key(key.seed(), 100);
-        assert_eq!(signer.seed_reveal(100).unwrap(), chain.reveal(100).unwrap());
-        assert_eq!(signer.seed_reveal(99).unwrap(), chain.reveal(99).unwrap());
-        assert_eq!(signer.seed_reveal(99).unwrap(), chain.reveal(99).unwrap());
-        assert!(signer.seed_reveal(10).is_err());
+        assert_eq!(
+            signer.seed_reveal(0, 100).unwrap(),
+            chain.reveal(100).unwrap()
+        );
+        assert_eq!(
+            signer.seed_reveal(0, 99).unwrap(),
+            chain.reveal(99).unwrap()
+        );
+        assert_eq!(
+            signer.seed_reveal(0, 99).unwrap(),
+            chain.reveal(99).unwrap()
+        );
+        assert!(signer.seed_reveal(0, 10).is_err());
         let local = ValidatorSigner::from(key.clone());
-        assert_eq!(local.seed_reveal(98).unwrap(), chain.reveal(98).unwrap());
+        assert_eq!(local.seed_reveal(0, 98).unwrap(), chain.reveal(98).unwrap());
+        // After a rotation: the next generation from the top, and never
+        // the old one again.
+        let next = common::seed_reveal::RevealChain::for_generation(key.seed(), 1, 100);
+        assert_eq!(
+            signer.seed_reveal(1, 100).unwrap(),
+            next.reveal(100).unwrap()
+        );
+        assert!(signer.seed_reveal(0, 98).is_err());
+        assert!(signer.seed_reveal(1, 10).is_err());
 
         // Wrong auth key: refused.
         assert!(RemoteSigner::connect(&address, vec![0u8; 32]).is_err());

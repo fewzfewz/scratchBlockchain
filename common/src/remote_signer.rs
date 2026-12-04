@@ -239,17 +239,26 @@ impl ValidatorSigner {
     }
 
     /// The hash-chain reveal owed when the chain state says `remaining`
-    /// reveals are left (`crate::seed_reveal`). The first call hashes the
-    /// chain (about a second for a full-length chain).
-    pub fn seed_reveal(&self, remaining: u64) -> Result<[u8; 32], String> {
+    /// reveals are left in chain `generation` (`crate::seed_reveal`). The
+    /// first call hashes the chain (about a second for a full-length chain).
+    ///
+    /// Wire: `remaining` (u64 LE) for generation 0, else `generation ‖
+    /// remaining` (two u64 LE).
+    pub fn seed_reveal(&self, generation: u64, remaining: u64) -> Result<[u8; 32], String> {
         match self {
             ValidatorSigner::Local(key, cache) => cache
-                .reveal(key.seed(), remaining)
+                .reveal(key.seed(), generation, remaining)
                 .ok_or_else(|| "no reveals left".to_string()),
-            ValidatorSigner::Remote(remote) => remote
-                .call("seed_reveal", &remaining.to_le_bytes())?
-                .try_into()
-                .map_err(|_| "signer returned a reveal that is not 32 bytes".to_string()),
+            ValidatorSigner::Remote(remote) => {
+                let mut data = Vec::with_capacity(16);
+                if generation > 0 {
+                    data.extend_from_slice(&generation.to_le_bytes());
+                }
+                data.extend_from_slice(&remaining.to_le_bytes());
+                remote.call("seed_reveal", &data)
+            }?
+            .try_into()
+            .map_err(|_| "signer returned a reveal that is not 32 bytes".to_string()),
         }
     }
 }

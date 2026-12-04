@@ -16,6 +16,12 @@ export interface TransactionRequest {
   maxPriorityFeePerGas?: BigNumberish;
   chainId?: number;
   nonce?: number;
+  /**
+   * Leave out the 1,952-byte public key. Only for an account whose key an
+   * earlier transaction already put on-chain (`Account.publicKeyRegistered`);
+   * the node rejects it otherwise. `ConnectedWallet` decides this itself.
+   */
+  omitPublicKey?: boolean;
 }
 
 export interface Transaction {
@@ -80,6 +86,8 @@ export interface Account {
   address: Address;
   balance: string;
   nonce: number;
+  /** The account's public key is on-chain, so its transactions may omit it. */
+  publicKeyRegistered?: boolean;
 }
 
 // ============================================================================

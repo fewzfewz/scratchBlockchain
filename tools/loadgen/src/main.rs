@@ -67,6 +67,11 @@ struct Args {
     /// Print the report as JSON.
     #[arg(long)]
     json: bool,
+    /// Send every transaction with its 1,952-byte public key. By default
+    /// each account registers its key with one warm-up transaction and
+    /// then leaves it out.
+    #[arg(long)]
+    with_keys: bool,
 }
 
 struct Rpc {
@@ -119,11 +124,18 @@ impl Rpc {
     }
 
     async fn account(&self, address: &Address) -> Result<(u128, u64)> {
-        let v = self
-            .get(&format!("/balance/0x{}", hex::encode(address)))
-            .await?;
+        let v = self.account_json(address).await?;
         let balance = v["balance"].as_str().unwrap_or("0").parse().unwrap_or(0);
         Ok((balance, v["nonce"].as_u64().unwrap_or(0)))
+    }
+
+    async fn account_json(&self, address: &Address) -> Result<serde_json::Value> {
+        self.get(&format!("/balance/0x{}", hex::encode(address)))
+            .await
+    }
+
+    async fn key_registered(&self, address: &Address) -> Result<bool> {
+        Ok(self.account_json(address).await?["public_key_registered"] == true)
     }
 
     async fn height(&self) -> Result<u64> {
@@ -190,6 +202,55 @@ fn transfer(
     };
     tx.sign_with(key);
     tx
+}
+
+/// `transfer`, leaving out the public key (already registered on-chain).
+fn transfer_keyless(
+    key: &SigningKey,
+    nonce: u64,
+    to: Address,
+    value: u128,
+    chain_id: u64,
+    max_fee: u64,
+    tip: u64,
+) -> Transaction {
+    let mut tx = transfer(key, nonce, to, value, chain_id, max_fee, tip);
+    tx.sign_without_key(key);
+    tx
+}
+
+/// Register every sender's public key: one keyed transaction each from
+/// those without, then wait until all are on-chain.
+async fn register_keys(
+    rpc: &Rpc,
+    senders: &[SigningKey],
+    chain_id: u64,
+    fee: (u64, u64),
+) -> Result<()> {
+    let mut pending = Vec::new();
+    for s in senders {
+        if !rpc.key_registered(&address(s)).await? {
+            pending.push(s);
+        }
+    }
+    eprintln!("registering the public keys of {} accounts", pending.len());
+    for s in &pending {
+        let (_, nonce) = rpc.account(&address(s)).await?;
+        let tx = transfer(s, nonce, [0x5e; 20], 1, chain_id, fee.0, fee.1);
+        rpc.submit_first(&tx)
+            .await
+            .map_err(|e| anyhow!("key registration refused: {}", e))?;
+    }
+    let deadline = Instant::now() + Duration::from_secs(180);
+    for s in &pending {
+        while !rpc.key_registered(&address(s)).await? {
+            if Instant::now() > deadline {
+                bail!("key registration stalled");
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+    Ok(())
 }
 
 fn address(key: &SigningKey) -> Address {
@@ -340,6 +401,9 @@ async fn main() -> Result<()> {
     let tip = 1_000_000_000u64;
     let max_fee = base_fee.saturating_mul(4).saturating_add(tip);
     fund(&rpc, &args, &funder, &senders, (max_fee, tip)).await?;
+    if !args.with_keys {
+        register_keys(&rpc, &senders, args.chain_id, (max_fee, tip)).await?;
+    }
 
     let mut nonces = Vec::with_capacity(senders.len());
     for s in &senders {
@@ -386,9 +450,14 @@ async fn main() -> Result<()> {
         let (rpc, senders, nonces) = (rpc.clone(), senders.clone(), nonces.clone());
         let (submitted, rejected, sent) = (submitted.clone(), rejected.clone(), sent.clone());
         let chain_id = args.chain_id;
+        let make = if args.with_keys {
+            transfer
+        } else {
+            transfer_keyless
+        };
         tokio::spawn(async move {
             let nonce = nonces[idx].fetch_add(1, Ordering::SeqCst);
-            let tx = transfer(&senders[idx], nonce, sink, 1, chain_id, max_fee, tip);
+            let tx = make(&senders[idx], nonce, sink, 1, chain_id, max_fee, tip);
             let hash = tx.hash();
             let at = Instant::now();
             sent.fetch_add(1, Ordering::Relaxed);

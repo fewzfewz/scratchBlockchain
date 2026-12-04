@@ -119,6 +119,17 @@ impl RateLimiter {
         peer: &PeerId,
         msg_type: MessageType,
     ) -> Result<(), String> {
+        self.check_and_consume_n(peer, msg_type, 1)
+    }
+
+    /// `check_and_consume` for a message carrying `n` items (a batch of
+    /// transactions counts as `n` transactions).
+    pub fn check_and_consume_n(
+        &mut self,
+        peer: &PeerId,
+        msg_type: MessageType,
+        n: u32,
+    ) -> Result<(), String> {
         // Check if peer is banned
         if let Some(ban_info) = self.banned_peers.get(peer) {
             if Instant::now() < ban_info.until {
@@ -142,7 +153,7 @@ impl RateLimiter {
             .or_insert_with(|| TokenBucket::new(capacity, refill_rate));
 
         // Try to consume a token
-        if bucket.try_consume(1.0) {
+        if bucket.try_consume(n.max(1) as f64) {
             Ok(())
         } else {
             // Rate limit exceeded

@@ -165,7 +165,7 @@ export async function fetchJson(path, opts) {
 
 export async function fetchBalance(address) {
   const d = await fetchJson(`/balance/${address.replace(/^0x/, '')}`)
-  return { balance: d.balance, nonce: d.nonce ?? 0 }
+  return { balance: d.balance, nonce: d.nonce ?? 0, publicKeyRegistered: d.public_key_registered === true }
 }
 
 export async function fetchStatus() {
@@ -265,9 +265,13 @@ export async function txHash(tx) {
   )
 }
 
-/** Attach the signer's public key and an ML-DSA-65 signature over `txHash(tx)`. */
-export async function signTx(tx, keyPair) {
-  tx.public_key = Array.from(keyPair.publicKey)
+/**
+ * Attach the signer's public key and an ML-DSA-65 signature over `txHash(tx)`.
+ * With `omitPublicKey` the 1,952-byte key is left out: only once an earlier
+ * transaction put it on-chain (`fetchBalance(...).publicKeyRegistered`).
+ */
+export async function signTx(tx, keyPair, omitPublicKey = false) {
+  tx.public_key = omitPublicKey ? [] : Array.from(keyPair.publicKey)
   const msg = await txHash(tx)
   tx.signature = Array.from(signBytes(msg, keyPair))
   return tx
@@ -324,7 +328,7 @@ export function intrinsicGas(payload) {
 export async function buildSignedTx({ from, to, valueWei, payload = [], gasLimit, chainId = 1 }) {
   const kp = loadWalletKeyPair()
   if (!kp) throw new Error('No wallet — create one on /wallet')
-  const { nonce } = await fetchBalance(from)
+  const { nonce, publicKeyRegistered } = await fetchBalance(from)
   const bytes = Array.isArray(payload) ? payload : Array.from(fromHex(String(payload).replace(/^0x/, '')))
   const tx = {
     sender: Array.from(fromHex(from.replace(/^0x/, ''))),
@@ -339,7 +343,7 @@ export async function buildSignedTx({ from, to, valueWei, payload = [], gasLimit
     chain_id: chainId,
     signature: [],
   }
-  return signTx(tx, kp)
+  return signTx(tx, kp, publicKeyRegistered)
 }
 
 export function receiptStatus(receipt) {

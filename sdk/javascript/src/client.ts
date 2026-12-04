@@ -102,6 +102,7 @@ export class ModularClient extends EventEmitter {
       address: address,
       balance: response.balance || "0",
       nonce: response.nonce || 0,
+      publicKeyRegistered: response.public_key_registered === true,
     };
   }
 

@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'react'
+import { useState, useEffect, useCallback, useRef } from 'react'
 import { Link } from 'react-router-dom'
 import { Wallet, Key, Eye, EyeOff, Copy, RefreshCw, Trash2, Send, Settings, Sliders, Droplets, Plus, History, ArrowRight, Link2, GitBranch } from 'lucide-react'
 import { Page, PageHeader, Card, Field, Button, Notice, LiveBadge, Badge, EmptyState, Modal, inputClass, buttonClass } from '../components/ui.jsx'
@@ -270,11 +270,19 @@ export default function WalletPage() {
     }
   }
 
+  // Whether the chain already has our public key (then txs may omit it).
+  const keyRegistered = useRef(false)
+
   const fetchNonce = async () => {
     if (!keyPair || !address) return 0
     try {
       const r = await window.fetch(`${apiUrl}/balance/${address.replace(/^0x/, '')}`)
-      if (r.ok) { const d = await r.json(); setNonce(d.nonce || 0); return d.nonce || 0 }
+      if (r.ok) {
+        const d = await r.json()
+        keyRegistered.current = d.public_key_registered === true
+        setNonce(d.nonce || 0)
+        return d.nonce || 0
+      }
     } catch { /* ignore */ }
     return 0
   }
@@ -352,7 +360,7 @@ export default function WalletPage() {
     try {
       showMsg('Preparing transaction...', 'info')
       const n = await fetchNonce()
-      const tx = await signTx(createTx(recipient, amt, n), keyPair)
+      const tx = await signTx(createTx(recipient, amt, n), keyPair, keyRegistered.current)
       showMsg('Sending...', 'info')
       const r = await window.fetch(`${apiUrl}/submit_tx`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },

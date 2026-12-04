@@ -248,6 +248,9 @@ pub async fn apply_extrinsics(
 ///   `amount` from the sender's balance to a registered validator.
 /// - `{"action":"claim_rewards"}` pays the sender's pending delegator
 ///   rewards (`economics`).
+/// - `{"action":"rotate_seed_commitment","seed_commitment":"<hex>",
+///   "seed_chain_length":4194304}` replaces a validator's nearly used-up
+///   proposer seed chain with the next generation (`seed_state::rotate`).
 ///
 /// They used to be RPC calls that wrote any stake into one node's state
 /// without moving any tokens.
@@ -271,6 +274,7 @@ fn staking_action(payload: &[u8]) -> Option<(String, serde_json::Value)> {
             | "evidence"
             | "proposal_evidence"
             | "claim_rewards"
+            | "rotate_seed_commitment"
     )
     .then_some((action, value))
 }
@@ -323,6 +327,28 @@ async fn apply_staking_action(
     slot: u64,
 ) -> Result<(), String> {
     let (action, value) = staking_action(payload).ok_or("Not a staking action")?;
+    // The sender's key: carried by the transaction, or registered by an
+    // earlier one (`verify_tx_signature_with`).
+    let sender_key = if tx.public_key.is_empty() {
+        crate::accounts::public_key(chain_store, &tx.sender)
+            .ok_or("the sender has no registered public key")?
+    } else {
+        tx.public_key.clone()
+    };
+    let seed_registration = |value: &serde_json::Value| {
+        let length = value
+            .get("seed_chain_length")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        crate::seed_state::parse_registration(
+            value
+                .get("seed_commitment")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default(),
+            length,
+        )
+        .map(|anchor| (anchor, length))
+    };
     match action.as_str() {
         "register_validator" => {
             let stake = parse_amount(&value, "stake")?;
@@ -333,23 +359,13 @@ async fn apply_staking_action(
                 .min(100);
             // The seed chain the validator will reveal from when proposing
             // (`node key-info` prints both values for a key).
-            let length = value
-                .get("seed_chain_length")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
-            let anchor = crate::seed_state::parse_registration(
-                value
-                    .get("seed_commitment")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default(),
-                length,
-            )?;
+            let (anchor, length) = seed_registration(&value)?;
             let (balance, _) = crate::accounts::load(chain_store, &tx.sender);
             if balance < stake {
                 return Err(format!("Insufficient balance to bond {}", stake));
             }
-            register_validator(trie, tx.sender, tx.public_key.to_vec(), stake, commission).await?;
-            crate::seed_state::register(trie, &tx.public_key, anchor, length).await?;
+            register_validator(trie, tx.sender, sender_key.clone(), stake, commission).await?;
+            crate::seed_state::register(trie, &sender_key, anchor, length).await?;
             bond(chain_store, &tx.sender, stake)?;
             info!(
                 "Validator {} registered with stake {}",
@@ -371,7 +387,7 @@ async fn apply_staking_action(
         }
         "unbond" => {
             let amount = parse_amount(&value, "amount")?;
-            crate::staking::unbond(trie, &tx.sender, &tx.public_key, amount, slot).await
+            crate::staking::unbond(trie, &tx.sender, &sender_key, amount, slot).await
         }
         "undelegate" => {
             let amount = parse_amount(&value, "amount")?;
@@ -379,7 +395,17 @@ async fn apply_staking_action(
             crate::staking::undelegate(trie, chain_store, &tx.sender, &validator, amount, slot)
                 .await
         }
-        "unjail" => crate::staking::unjail(trie, &tx.sender, &tx.public_key, slot).await,
+        "unjail" => crate::staking::unjail(trie, &tx.sender, &sender_key, slot).await,
+        "rotate_seed_commitment" => {
+            let (anchor, length) = seed_registration(&value)?;
+            let generation = crate::seed_state::rotate(trie, &sender_key, anchor, length).await?;
+            info!(
+                "Validator {} rotated to seed chain generation {}",
+                hex::encode(&tx.sender[..6]),
+                generation
+            );
+            Ok(())
+        }
         "claim_rewards" => {
             let amount = crate::economics::claim(trie, chain_store, &tx.sender).await?;
             info!(
@@ -899,6 +925,56 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!((seed.commitment, seed.remaining), (anchor, 8));
+    }
+
+    /// A validator moves to the next seed chain generation with a key-less
+    /// `rotate_seed_commitment`, but only once its chain is nearly used up.
+    #[tokio::test]
+    async fn seed_chain_rotation() {
+        let inner = Arc::new(storage::MemDb::new());
+        let chain_store = Arc::new(ChainStore::new(inner.clone()));
+        let trie = Arc::new(Mutex::new(PatriciaTrie::new(inner).unwrap()));
+        let key = common::crypto::SigningKey::from_seed([12; 32]);
+        let pk = key.public_key();
+        let sender = common::crypto::derive_address_from_public_key(&pk);
+        chain_store
+            .put_state(&crate::accounts::public_key_slot(&sender), &pk)
+            .unwrap();
+        let rotate = |length: u64| {
+            let next = common::seed_reveal::RevealChain::for_generation(key.seed(), 1, length);
+            let mut tx = staking_tx(
+                12,
+                serde_json::json!({"action": "rotate_seed_commitment",
+                    "seed_commitment": hex::encode(next.anchor()), "seed_chain_length": length}),
+            );
+            tx.sign_without_key(&key);
+            (tx, next.anchor())
+        };
+        let window = crate::seed_state::ROTATE_WINDOW;
+
+        // Too early: refused.
+        crate::seed_state::register(&trie, &pk, [1; 32], window + 1)
+            .await
+            .unwrap();
+        let (tx, _) = rotate(64);
+        apply_extrinsics(&trie, &chain_store, std::slice::from_ref(&tx), 3)
+            .await
+            .unwrap();
+        let state = crate::seed_state::get(&trie, &pk).await.unwrap().unwrap();
+        assert_eq!((state.generation, state.remaining), (0, window + 1));
+
+        crate::seed_state::register(&trie, &pk, [1; 32], window)
+            .await
+            .unwrap();
+        let (tx, anchor) = rotate(64);
+        apply_extrinsics(&trie, &chain_store, std::slice::from_ref(&tx), 4)
+            .await
+            .unwrap();
+        let state = crate::seed_state::get(&trie, &pk).await.unwrap().unwrap();
+        assert_eq!(
+            (state.generation, state.remaining, state.commitment()),
+            (1, 64, Ok(anchor))
+        );
     }
 
     #[tokio::test]

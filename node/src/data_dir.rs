@@ -38,7 +38,10 @@ use std::path::{Path, PathBuf};
 /// 6. Post-quantum: ML-DSA-65 keys and signatures everywhere (new addresses),
 ///    hash-chain seed reveals instead of the VRF (`NEBULA_HEADER_V4`,
 ///    `NEBULA_TX_V3`), binary byte fields on the wire.
-pub const STORAGE_FORMAT: u32 = 6;
+/// 7. Compact commit certificates (validator addresses, `NEBULA_COMMIT_V2`
+///    hash), account public-key registry (`acct_pk:` in flat state), seed
+///    chain generations.
+pub const STORAGE_FORMAT: u32 = 7;
 
 pub const DB_DIR: &str = "chaindb";
 pub const MANIFEST: &str = "chain_manifest.json";

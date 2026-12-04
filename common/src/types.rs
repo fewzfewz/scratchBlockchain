@@ -290,6 +290,14 @@ impl Transaction {
         self.signature = key.sign(&self.hash());
     }
 
+    /// Sign without carrying the public key, for a sender whose key an
+    /// earlier transaction registered on-chain (about 1.9 KB smaller).
+    pub fn sign_without_key(&mut self, key: &crate::crypto::SigningKey) {
+        self.public_key = Vec::new();
+        self.sender = crate::crypto::derive_address_from_public_key(&key.public_key());
+        self.signature = key.sign(&self.hash());
+    }
+
     /// Create a simple transfer transaction with default gas values
     pub fn simple_transfer(
         sender: Address,

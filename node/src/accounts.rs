@@ -69,6 +69,22 @@ pub fn address_of_public_key(public_key: &[u8]) -> [u8; 20] {
     addr
 }
 
+/// Flat-state key under which an account's public key is registered (see
+/// `common::validation::verify_tx_signature_with`). Part of the state root.
+pub const PUBLIC_KEY_PREFIX: &[u8] = b"acct_pk:";
+
+pub fn public_key_slot(addr: &[u8]) -> Vec<u8> {
+    let mut key = PUBLIC_KEY_PREFIX.to_vec();
+    key.extend_from_slice(addr);
+    key
+}
+
+/// The account's registered public key, if it has sent a transaction with
+/// it (registered by `BlockExecutor::execute_and_commit`).
+pub fn public_key(chain: &ChainStore, addr: &[u8]) -> Option<Vec<u8>> {
+    chain.get_state(&public_key_slot(addr)).ok().flatten()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

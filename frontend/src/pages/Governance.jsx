@@ -55,11 +55,16 @@ const buildGovTx = (wallet, payloadObj, nonceVal) => {
 
 async function submitGovTx(wallet, payloadObj, apiUrl) {
   let nonce = 0;
+  let registered = false;
   try {
     const r = await window.fetch(`${apiUrl}/balance/${wallet.address}`);
-    if (r.ok) { const d = await r.json(); nonce = d.nonce || 0; }
+    if (r.ok) {
+      const d = await r.json();
+      nonce = d.nonce || 0;
+      registered = d.public_key_registered === true;
+    }
   } catch { /* keep nonce 0 */ }
-  const tx = await signTx(buildGovTx(wallet, payloadObj, nonce), wallet);
+  const tx = await signTx(buildGovTx(wallet, payloadObj, nonce), wallet, registered);
   const res = await window.fetch(`${apiUrl}/submit_tx`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },

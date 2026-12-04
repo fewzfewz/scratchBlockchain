@@ -111,6 +111,26 @@ impl TransactionValidator {
 /// Every executor branch (native, EVM, WASM, governance) must call this before
 /// trusting `tx.sender`.
 pub fn verify_tx_signature(tx: &Transaction, expected_chain_id: u64) -> Result<()> {
+    verify_tx_signature_with(tx, expected_chain_id, &|_| None)
+}
+
+/// Looks up an account's registered public key in committed state.
+pub type KeyResolver = dyn Fn(&Address) -> Option<Vec<u8>> + Send + Sync;
+
+/// `verify_tx_signature`, for transactions that may omit their public key.
+///
+/// The first transaction an account sends carries its ML-DSA public key
+/// (1,952 bytes), and executing it registers the key on-chain. Later
+/// transactions may leave `public_key` empty. Their signature is then
+/// checked against the registered key from `resolve`, which saves about
+/// 36% of a transfer's size. The signed hash length-prefixes `public_key`,
+/// so a transaction signed without the key cannot be turned into one with
+/// it, or the reverse.
+pub fn verify_tx_signature_with(
+    tx: &Transaction,
+    expected_chain_id: u64,
+    resolve: &(dyn Fn(&Address) -> Option<Vec<u8>> + Sync),
+) -> Result<()> {
     match tx.chain_id {
         Some(id) if id == expected_chain_id => {}
         other => {
@@ -122,12 +142,22 @@ pub fn verify_tx_signature(tx: &Transaction, expected_chain_id: u64) -> Result<(
         }
     }
 
-    if !signature_ok(tx) {
-        return Err(anyhow!("Invalid signature"));
+    let registered;
+    let key: &[u8] = if tx.public_key.is_empty() {
+        registered = resolve(&tx.sender).ok_or_else(|| {
+            anyhow!("sender has no registered public key yet: include public_key in its first transaction")
+        })?;
+        &registered
+    } else {
+        &tx.public_key
+    };
+
+    if crate::crypto::derive_address_from_public_key(key) != tx.sender {
+        return Err(anyhow!("Public key does not match sender"));
     }
 
-    if crate::crypto::derive_address_from_public_key(&tx.public_key) != tx.sender {
-        return Err(anyhow!("Public key does not match sender"));
+    if !signature_ok(tx, key) {
+        return Err(anyhow!("Invalid signature"));
     }
 
     Ok(())
@@ -153,7 +183,7 @@ fn cache_key(tx: &Transaction) -> [u8; 32] {
     crate::crypto::hash(&buf)
 }
 
-fn signature_ok(tx: &Transaction) -> bool {
+fn signature_ok(tx: &Transaction, public_key: &[u8]) -> bool {
     let key = cache_key(tx);
     {
         let guard = VERIFIED.lock().unwrap_or_else(|p| p.into_inner());
@@ -161,7 +191,7 @@ fn signature_ok(tx: &Transaction) -> bool {
             return true;
         }
     }
-    if !tx.verify(&tx.public_key) {
+    if !tx.verify(public_key) {
         return false;
     }
     let mut guard = VERIFIED.lock().unwrap_or_else(|p| p.into_inner());
@@ -257,6 +287,30 @@ mod signature_tests {
     fn rejects_wrong_or_missing_chain_id() {
         let key = SigningKey::from_seed([3u8; 32]);
         assert!(verify_tx_signature(&signed_tx(&key, Some(2)), 1).is_err());
+    }
+
+    #[test]
+    fn a_registered_key_may_be_omitted() {
+        let key = SigningKey::from_seed([6u8; 32]);
+        let mut tx = Transaction::simple_transfer([0; 20], [1; 20], 7, 3, 1);
+        tx.sign_with(&key);
+        let sender = tx.sender;
+        // Signed without the key (the client knows it is registered).
+        let mut bare = tx.clone();
+        bare.public_key = Vec::new();
+        bare.signature = key.sign(&bare.hash());
+        let pk = key.public_key();
+        let registered = move |a: &Address| (*a == sender).then(|| pk.clone());
+        assert!(verify_tx_signature_with(&bare, 1, &registered).is_ok());
+        // Unregistered sender: refused, with a clear reason.
+        assert!(verify_tx_signature(&bare, 1).is_err());
+        // The full-key signature does not carry over to the bare form.
+        let mut stripped = tx.clone();
+        stripped.public_key = Vec::new();
+        assert!(verify_tx_signature_with(&stripped, 1, &registered).is_err());
+        // Another account's registered key does not authenticate it.
+        let other = SigningKey::from_seed([8u8; 32]).public_key();
+        assert!(verify_tx_signature_with(&bare, 1, &move |_| Some(other.clone())).is_err());
         assert!(verify_tx_signature(&signed_tx(&key, None), 1).is_err());
     }
 }

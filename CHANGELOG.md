@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+### Smaller transactions and certificates, seed rotation (Dec 2026) — STORAGE_FORMAT 7, network reset
+- **Public key once per account:** an account's first transaction with its key registers the key on-chain (`acct_pk:<address>`, part of the state root). Later transactions may omit `public_key` (about 3.4 KB instead of 5.4 KB per transfer). `/balance` reports `public_key_registered`. The JS SDK, the Python SDK, the web wallet and `loadgen` omit the key once it is registered.
+- **Compact commit certificates:** signers are named by 20-byte address instead of their 1,952-byte key (`CommitWire`, hash domain `NEBULA_COMMIT_V2`), about 37% smaller per vote.
+- **Seed chain rotation:** `rotate_seed_commitment` moves a validator to the next generation of its hash chain once 100,000 or fewer reveals are left. Nodes with a local key submit it themselves. `node key-info --generation N`; the remote signer's `seed_reveal` op takes `generation ‖ remaining`.
+- **Batched transaction gossip:** transactions are gossiped in batches of up to 64 (or 512 KB, or 20 ms) on `/blockchain/tx/2.0.0`, with each batch's signatures checked in parallel.
+
 ### Compact blocks (Dec 2026)
 - Proposals and finalized blocks are gossiped as header + transaction hashes (about 30 KB instead of 4 MB). Receivers rebuild them from their mempool and a recent-transaction cache, and fetch missing transactions from the relaying peer (`/nebula/txs/1.0.0`) before forwarding. Gossip topics are now `/blockchain/consensus/2.0.0` and `/blockchain/blocks/2.0.0`, so all nodes must upgrade together.
 - Measured: 206 tx/s at saturation (was 150–162) with steady 3.9 s blocks.

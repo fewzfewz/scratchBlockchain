@@ -188,6 +188,9 @@ impl Pool {
 pub struct Mempool {
     pool: Mutex<Pool>,
     config: MempoolConfig,
+    /// Registered public keys (committed state), for transactions that omit
+    /// theirs. Without it such transactions are refused.
+    key_resolver: Option<std::sync::Arc<common::validation::KeyResolver>>,
 }
 
 impl Mempool {
@@ -196,7 +199,13 @@ impl Mempool {
         Self {
             pool: Mutex::new(Pool::default()),
             config,
+            key_resolver: None,
         }
+    }
+
+    /// Look up registered keys for transactions without `public_key`.
+    pub fn set_key_resolver(&mut self, resolver: std::sync::Arc<common::validation::KeyResolver>) {
+        self.key_resolver = Some(resolver);
     }
 
     /// Stateless checks: signature, chain ID, gas bounds and fee rules.
@@ -235,9 +244,12 @@ impl Mempool {
     /// verify under `tx.public_key`, and `sender` must be derived from it.
     fn verify_signer(&self, tx: &Transaction) -> Result<()> {
         match self.config.chain_id {
-            Some(chain_id) => {
-                common::validation::verify_tx_signature(tx, chain_id)?;
-            }
+            Some(chain_id) => match &self.key_resolver {
+                Some(resolve) => {
+                    common::validation::verify_tx_signature_with(tx, chain_id, resolve.as_ref())?;
+                }
+                None => common::validation::verify_tx_signature(tx, chain_id)?,
+            },
             None => {
                 if !tx.verify(&tx.public_key) {
                     return Err(anyhow!("Invalid signature"));
@@ -562,6 +574,11 @@ impl MevMempool {
     /// Pending transaction count (regular pool only).
     pub fn size(&self) -> usize {
         self.regular.size()
+    }
+
+    /// See `Mempool::set_key_resolver`.
+    pub fn set_key_resolver(&mut self, resolver: std::sync::Arc<common::validation::KeyResolver>) {
+        self.regular.set_key_resolver(resolver);
     }
 
     /// A pending regular transaction by hash (to rebuild compact blocks).

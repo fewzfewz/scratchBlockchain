@@ -41,7 +41,7 @@ pub(super) async fn handle_submit_tx(
 ) -> Result<impl warp::Reply, Infallible> {
     // Reject unauthenticated txs up front with a clear message (the mempool
     // checks again, and so does block execution).
-    if let Err(e) = common::validation::verify_tx_signature(&tx, chain_id) {
+    if let Err(e) = tx_pool.verify_signature(&tx, chain_id) {
         return Ok(warp::reply::json(&SubmitTxResponse {
             status: format!("error: {}", e),
             hash: String::new(),
@@ -161,37 +161,17 @@ pub(super) async fn handle_get_balance(
                 address: address_str,
                 balance: "0".into(),
                 nonce: 0,
+                public_key_registered: false,
             }))
         }
     };
-
-    match chain_store.get_state(&address_bytes) {
-        Ok(Some(encoded)) => {
-            #[derive(serde::Deserialize)]
-            struct AccountEncoded {
-                balance: String,
-                nonce: u64,
-            }
-            if let Ok(acc) = serde_json::from_slice::<AccountEncoded>(&encoded) {
-                Ok(warp::reply::json(&BalanceResponse {
-                    address: address_str,
-                    balance: acc.balance,
-                    nonce: acc.nonce,
-                }))
-            } else {
-                Ok(warp::reply::json(&BalanceResponse {
-                    address: address_str,
-                    balance: "0".into(),
-                    nonce: 0,
-                }))
-            }
-        }
-        _ => Ok(warp::reply::json(&BalanceResponse {
-            address: address_str,
-            balance: "0".into(),
-            nonce: 0,
-        })),
-    }
+    let (balance, nonce) = crate::accounts::load(&chain_store, &address_bytes);
+    Ok(warp::reply::json(&BalanceResponse {
+        address: address_str,
+        balance: balance.to_string(),
+        nonce,
+        public_key_registered: crate::accounts::public_key(&chain_store, &address_bytes).is_some(),
+    }))
 }
 
 pub(super) async fn handle_get_receipt(

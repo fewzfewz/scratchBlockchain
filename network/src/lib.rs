@@ -80,7 +80,17 @@ use tracing::{debug, info, warn};
 
 /// Topic for broadcasting new transactions
 /// Format: /blockchain/tx/{version}
-const TRANSACTION_TOPIC: &str = "/blockchain/tx/1.0.0";
+/// Transactions are gossiped in batches (`TransactionBatch`).
+const TRANSACTION_TOPIC: &str = "/blockchain/tx/2.0.0";
+
+/// A transaction batch is published once it holds this many transactions…
+const TX_BATCH_MAX: usize = 64;
+/// …or this many bytes…
+const TX_BATCH_MAX_BYTES: usize = 512 * 1024;
+/// …or this long after its first transaction.
+const TX_BATCH_DELAY: Duration = Duration::from_millis(20);
+/// Most transactions a received batch may carry.
+const TX_BATCH_LIMIT: usize = 256;
 
 /// Topic for broadcasting new blocks
 /// Format: /blockchain/blocks/{version}
@@ -99,6 +109,14 @@ const CONSENSUS_TOPIC: &str = "/blockchain/consensus/2.0.0";
 pub struct TransactionMessage {
     /// The actual transaction
     pub transaction: Transaction,
+}
+
+/// Transactions gossiped together: one gossip message (one message ID,
+/// one round of IHAVE/IWANT, one validation pass with the signatures
+/// checked in parallel) per batch instead of per transaction.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TransactionBatch {
+    pub transactions: Vec<Transaction>,
 }
 
 /// Wrapper for block messages sent over gossip network
@@ -212,6 +230,23 @@ pub enum NetworkCommand {
 
     /// Where compact blocks find transactions (the node's mempool).
     SetTxLookup(TxLookupHandle),
+
+    /// Registered account public keys (committed state), for transactions
+    /// that omit theirs.
+    SetKeyLookup(KeyLookupHandle),
+}
+
+/// Registered public key of an account.
+pub type KeyLookup = Arc<common::validation::KeyResolver>;
+
+/// `KeyLookup` for `NetworkCommand` (which derives `Debug`).
+#[derive(Clone)]
+pub struct KeyLookupHandle(pub KeyLookup);
+
+impl std::fmt::Debug for KeyLookupHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("KeyLookupHandle")
+    }
 }
 
 /// `TxLookup` for `NetworkCommand` (which derives `Debug`).
@@ -283,6 +318,10 @@ pub struct NetworkService {
 
     /// Reconnection interval for maintaining peer connections
     reconnect_interval: tokio::time::Interval,
+    /// Transactions waiting to be gossiped as one `TransactionBatch`.
+    tx_batch: Vec<Transaction>,
+    tx_batch_bytes: usize,
+    tx_flush: tokio::time::Interval,
     /// Peer behind each address we dialed, so the reconnect loop does not
     /// open yet another connection to a peer that is already connected.
     dialed_peers: HashMap<String, PeerId>,
@@ -313,6 +352,10 @@ pub struct NetworkService {
     tx_cache: TxCache,
     /// The node's mempool, from `SetTxLookup`.
     tx_lookup: Option<TxLookup>,
+    /// Registered account keys, from `SetKeyLookup`.
+    key_lookup: Option<KeyLookup>,
+    /// Validator keys by address (certificates name validators by address).
+    validator_by_address: HashMap<[u8; 20], Vec<u8>>,
     /// Compact blocks waiting for fetched transactions, by fetch request.
     /// Their gossip validation is reported when they complete.
     rebuilding: HashMap<request_response::RequestId, Rebuild>,
@@ -555,6 +598,13 @@ impl NetworkService {
             peer_store,
             reputation_file,
             reconnect_interval: tokio::time::interval(Duration::from_secs(15)),
+            tx_batch: Vec::new(),
+            tx_batch_bytes: 0,
+            tx_flush: {
+                let mut i = tokio::time::interval(TX_BATCH_DELAY);
+                i.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                i
+            },
             dialed_peers: HashMap::new(),
             shutting_down: false,
             bytes_rx: 0,
@@ -565,6 +615,8 @@ impl NetworkService {
             inbound_ips: HashMap::new(),
             tx_cache: TxCache::new(TX_CACHE_BYTES),
             tx_lookup: None,
+            key_lookup: None,
+            validator_by_address: HashMap::new(),
             rebuilding: HashMap::new(),
         };
 
@@ -655,6 +707,11 @@ impl NetworkService {
                             break;
                         }
                     }
+                },
+
+                // Publish a partial transaction batch.
+                _ = self.tx_flush.tick(), if !self.tx_batch.is_empty() => {
+                    self.flush_tx_batch();
                 },
 
                 // Periodic reconnection to known peers
@@ -971,9 +1028,33 @@ impl NetworkService {
 
         match topic {
             TRANSACTION_TOPIC => {
+                let batch = match common::wire::decode::<TransactionBatch>(&message.data) {
+                    Ok(b)
+                        if !b.transactions.is_empty() && b.transactions.len() <= TX_BATCH_LIMIT =>
+                    {
+                        b.transactions
+                    }
+                    Ok(_) => {
+                        warn!(
+                            "Rejecting an empty or oversized transaction batch from {}",
+                            source
+                        );
+                        self.penalize(source, 10);
+                        return Some(Reject);
+                    }
+                    Err(e) => {
+                        warn!("Failed to deserialize transaction batch: {}", e);
+                        self.penalize(source, 10);
+                        return Some(Reject);
+                    }
+                };
                 {
                     let mut limiter = self.rate_limiter.lock().await;
-                    if let Err(e) = limiter.check_and_consume(&source, MessageType::Transaction) {
+                    if let Err(e) = limiter.check_and_consume_n(
+                        &source,
+                        MessageType::Transaction,
+                        batch.len() as u32,
+                    ) {
                         // Shed load, but don't blame the peer: an honest node
                         // relays every burst its users submit.
                         debug!(
@@ -984,23 +1065,43 @@ impl NetworkService {
                     }
                 }
 
-                let tx = match common::wire::decode::<TransactionMessage>(&message.data) {
-                    Ok(tx_msg) => tx_msg.transaction,
-                    Err(e) => {
-                        warn!("Failed to deserialize transaction: {}", e);
-                        self.penalize(source, 10);
-                        return Some(Reject);
-                    }
-                };
-                if let Err(e) = validate::transaction(&tx) {
-                    warn!("Rejecting gossiped transaction from {}: {}", source, e);
+                // Check every signature, in parallel. A transaction without
+                // its key, from an account whose key we do not have yet (we
+                // may be behind), is not ours to judge: we keep the rest but
+                // do not forward the batch.
+                use rayon::prelude::*;
+                let lookup = self.key_lookup.clone();
+                let resolve = move |a: &[u8; 20]| lookup.as_ref().and_then(|k| k(a));
+                let verdicts: Vec<Option<Result<(), String>>> = batch
+                    .par_iter()
+                    .map(|tx| {
+                        if tx.public_key.is_empty() && resolve(&tx.sender).is_none() {
+                            None
+                        } else {
+                            Some(validate::transaction_with(tx, &resolve))
+                        }
+                    })
+                    .collect();
+                if let Some(Some(Err(e))) = verdicts.iter().find(|v| matches!(v, Some(Err(_)))) {
+                    warn!(
+                        "Rejecting gossiped transaction batch from {}: {}",
+                        source, e
+                    );
                     self.penalize(source, 20);
                     return Some(Reject);
                 }
-                debug!("💰 Received transaction from {}", source);
+                let unknown = verdicts.iter().any(Option::is_none);
+                debug!("💰 Received {} transactions from {}", batch.len(), source);
                 self.reward(source);
-                self.tx_cache.insert(tx.clone());
-                self.emit(NetworkEvent::TransactionReceived(tx));
+                for (tx, verdict) in batch.into_iter().zip(verdicts) {
+                    if verdict.is_some() {
+                        self.tx_cache.insert(tx.clone());
+                        self.emit(NetworkEvent::TransactionReceived(tx));
+                    }
+                }
+                if unknown {
+                    return Some(Ignore);
+                }
                 Some(gossipsub::MessageAcceptance::Accept)
             }
 
@@ -1015,7 +1116,10 @@ impl NetworkService {
                         return Some(Reject);
                     }
                     // The commit certificate needs no transactions.
-                    if let Err(e) = validate::block(&msg.block.shell()) {
+                    let shell = msg.block.shell();
+                    if let Err(e) =
+                        validate::block(&shell, &|a| self.validator_by_address.get(a).cloned())
+                    {
                         warn!("Rejecting gossiped block from {}: {}", source, e);
                         self.penalize(source, 20);
                         return Some(Reject);
@@ -1261,7 +1365,12 @@ impl NetworkService {
         let Some(txs) = partial.complete() else {
             return Ignore;
         };
-        if let Err(e) = txs.iter().try_for_each(validate::transaction) {
+        let resolve = self.key_lookup.clone();
+        let resolve = move |a: &[u8; 20]| resolve.as_ref().and_then(|k| k(a));
+        if let Err(e) = txs
+            .iter()
+            .try_for_each(|tx| validate::transaction_with(tx, &resolve))
+        {
             warn!("Rejecting compact block from {}: {}", source, e);
             self.penalize(source, 20);
             return Reject;
@@ -1398,7 +1507,20 @@ impl NetworkService {
                 self.tx_lookup = Some(lookup);
             }
 
+            NetworkCommand::SetKeyLookup(KeyLookupHandle(lookup)) => {
+                self.key_lookup = Some(lookup);
+            }
+
             NetworkCommand::SetValidatorSet(validators) => {
+                self.validator_by_address = validators
+                    .iter()
+                    .map(|(key, _)| {
+                        (
+                            common::crypto::derive_address_from_public_key(key),
+                            key.clone(),
+                        )
+                    })
+                    .collect();
                 self.validator_keys = validators.into_iter().collect();
             }
 
@@ -1418,24 +1540,40 @@ impl NetworkService {
     // Broadcasting Methods
     // ========================================================================
 
-    /// Broadcast a transaction to all peers via gossipsub
+    /// Queue a transaction for gossip; it is published in the next
+    /// `TransactionBatch` (`TX_BATCH_*`).
     fn broadcast_transaction(&mut self, tx: Transaction) {
         self.tx_cache.insert(tx.clone());
-        let msg = TransactionMessage { transaction: tx };
-        let topic = IdentTopic::new(TRANSACTION_TOPIC);
+        if self.tx_batch.is_empty() {
+            // The flush timer counts from the first transaction.
+            self.tx_flush.reset();
+        }
+        self.tx_batch_bytes += common::wire::encoded_len(&tx);
+        self.tx_batch.push(tx);
+        if self.tx_batch.len() >= TX_BATCH_MAX || self.tx_batch_bytes >= TX_BATCH_MAX_BYTES {
+            self.flush_tx_batch();
+        }
+    }
 
-        match common::wire::encode(&msg) {
+    /// Publish the queued transactions as one gossip message.
+    fn flush_tx_batch(&mut self) {
+        self.tx_batch_bytes = 0;
+        let transactions = std::mem::take(&mut self.tx_batch);
+        if transactions.is_empty() {
+            return;
+        }
+        let count = transactions.len();
+        match common::wire::encode(&TransactionBatch { transactions }) {
             Ok(data) => {
                 self.bytes_tx += data.len() as u64;
+                let topic = IdentTopic::new(TRANSACTION_TOPIC);
                 if let Err(e) = self.swarm.behaviour_mut().gossipsub.publish(topic, data) {
-                    log_publish_error("transaction", e);
+                    log_publish_error("transaction batch", e);
                 } else {
-                    debug!("📡 Broadcasted transaction to network");
+                    debug!("📡 Broadcast {} transactions", count);
                 }
             }
-            Err(e) => {
-                warn!("Failed to serialize transaction: {}", e);
-            }
+            Err(e) => warn!("Failed to serialize transaction batch: {}", e),
         }
     }
 

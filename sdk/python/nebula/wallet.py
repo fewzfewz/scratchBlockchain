@@ -94,9 +94,14 @@ class Wallet:
         parts.append(int(tx.get("value", 0)).to_bytes(16, "little"))
         return _sha256(b"".join(parts))
 
-    def sign_tx(self, tx: dict[str, Any]) -> dict[str, Any]:
-        """Set ``public_key`` and ``signature`` on a node-format tx dict."""
-        tx["public_key"] = list(self.public_key)
+    def sign_tx(self, tx: dict[str, Any], omit_public_key: bool = False) -> dict[str, Any]:
+        """Set ``public_key`` and ``signature`` on a node-format tx dict.
+
+        ``omit_public_key`` leaves the 1,952-byte key out: allowed once an
+        earlier transaction put it on-chain (``/balance`` reports
+        ``public_key_registered``).
+        """
+        tx["public_key"] = [] if omit_public_key else list(self.public_key)
         tx["signature"] = list(self.sign(self.hash_tx(tx)))
         return tx
 
@@ -119,7 +124,9 @@ class Wallet:
             "to": None,
             "signature": [],
         }
-        return client.submit_tx(self.sign_tx(tx))
+        return client.submit_tx(
+            self.sign_tx(tx, omit_public_key=bool(bal.get("public_key_registered")))
+        )
 
     def send_nbl(
         self,
@@ -150,4 +157,6 @@ class Wallet:
             "to": list(recipient),
             "signature": [],
         }
-        return client.submit_tx(self.sign_tx(tx))
+        return client.submit_tx(
+            self.sign_tx(tx, omit_public_key=bool(bal.get("public_key_registered")))
+        )

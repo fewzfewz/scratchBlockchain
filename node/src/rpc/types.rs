@@ -34,6 +34,9 @@ pub(super) struct BalanceResponse {
     pub(super) address: String,
     pub(super) balance: String,
     pub(super) nonce: u64,
+    /// The account's public key is on-chain: its transactions may omit
+    /// `public_key` (about 36% smaller).
+    pub(super) public_key_registered: bool,
 }
 
 #[derive(Debug, Serialize)]

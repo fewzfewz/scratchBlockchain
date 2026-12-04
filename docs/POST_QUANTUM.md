@@ -61,6 +61,24 @@ SHA-256(
 The public key is part of the transaction (and of the hash). `sender` must
 equal the address derived from it.
 
+**Public key once per account.** The first transaction an account sends
+with its key registers the key on-chain (flat state, `acct_pk:<address>`,
+part of the state root). Later transactions may leave `public_key` empty
+(length 0 in the hash). The node then checks the signature against the
+registered key. That makes a transfer about 3.4 KB instead of 5.4 KB.
+Keys are resolved from committed state: a key-less transaction is refused
+until the block that registered its key is committed, including in the same
+block. `/balance/<address>` reports `public_key_registered`. The JS SDK's
+`ConnectedWallet`, the Python SDK's `send_nbl`/`submit_governance_action`
+and the web wallet leave the key out once it is registered.
+
+**Compact commit certificates.** A block's commit certificate names each
+signer by its 20-byte address, not its 1,952-byte key, and states height,
+round and block hash once (`CommitWire`). The verifier looks the key up in
+the validator set. A 4-validator certificate drops from about 21 KB to
+about 13 KB. The certificate hash (`NEBULA_COMMIT_V2`) covers addresses
+and signatures.
+
 ## Proposer-schedule randomness: hash-chain reveal
 
 The VRF this replaced was elliptic-curve based. A hash chain gives the same
@@ -95,11 +113,23 @@ block ahead, as with the VRF.
   thousand hashes.
 - The node warns when fewer than 10,000 reveals remain and stops proposing
   at zero. It still votes.
-- **Limit:** there is no rotation yet. 2²² reveals last about two years for
-  a validator that proposes a quarter of all blocks at a 3 s block time. A
-  `rotate_seed_commitment` transaction is planned before that matters.
+- **Rotation.** 2²² reveals last about two years for a validator that
+  proposes a quarter of all blocks at a 3 s block time. Once 100,000 or
+  fewer are left (`ROTATE_WINDOW`), the validator may replace its chain with
+  the next *generation*:
+  `{"action":"rotate_seed_commitment","seed_commitment":…,"seed_chain_length":…}`
+  sent from the validator key. Each generation's secret is
+  `SHA-256("NEBULA_REVEAL_SECRET_V1" ‖ key seed ‖ u64 LE generation)`, so
+  nothing revealed from one chain says anything about the next. Rotation
+  is not allowed earlier, because a validator that could rotate at will
+  could choose among chains, and so among the seeds it reveals. A node with
+  a local key submits the rotation itself when the window opens. With a
+  remote signer the node logs the command:
+  `node key-info --key <file> --generation <n>` prints the values.
 - `nebula-signer` refuses to reveal a value earlier in the chain than one it
-  has already revealed.
+  has already revealed, and to go back to an older generation. The
+  `seed_reveal` op takes `remaining` (u64 LE) for generation 0, or
+  `generation ‖ remaining` (two u64 LE).
 
 ## Peer-to-peer: ML-KEM-768 (`network/src/pq_secure.rs`)
 
@@ -165,6 +195,8 @@ settings:
 | Base fee | Follows **gas or bytes**, whichever is fuller | Blocks fill up by bytes at about 53% of the gas limit. On gas alone the base fee kept falling while every block was full. Now it rises about 12% per full block. |
 | BFT safety state | Block files written once, plus a 250-byte state file per vote | Every vote fsynced the locked block as JSON (29 MB per write with ML-DSA blocks). That saturated the disk and stalled consensus. |
 | Committed-block gossip | Only the proposer publishes, compact | The other validators already have the block from the proposal. |
+| Transaction gossip | Batches of up to 64 transactions, 512 KB or 20 ms (`TransactionBatch`, `/blockchain/tx/2.0.0`) | One gossip message, message ID and IHAVE/IWANT round per batch instead of per transaction; signatures in a batch are checked in parallel. |
+| Public keys | Sent once per account, then omitted | About 3.4 KB per transfer instead of 5.4 KB, so a 4 MiB block holds about 1,200 transfers instead of 750. |
 | Network → node channel | 4,096 events, 1,024 kept free for consensus | A burst of transactions can no longer push out votes. |
 
 **Measured throughput:** with compact blocks, about 206 transfers per
@@ -177,7 +209,8 @@ by gas. See `tools/loadgen/README.md`.
 
 ## Upgrading an existing node
 
-This is a hard reset: `STORAGE_FORMAT` is 6. Keys, addresses, the
+This is a hard reset: `STORAGE_FORMAT` is 7 (6 introduced ML-DSA; 7 added
+compact certificates, the key registry and seed generations). Keys, addresses, the
 transaction and header formats and the wire encoding all changed.
 
 1. Stop the node and clear the data directory (or start with a fresh one).

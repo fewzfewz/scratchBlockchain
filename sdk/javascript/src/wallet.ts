@@ -191,7 +191,7 @@ export class Wallet {
     const value = BigInt(tx.value ?? 0).toString();
 
     const senderBytes = hexToBytes(sender.startsWith("0x") ? sender.slice(2) : sender);
-    const pubKeyBytes = hexToBytes(this.publicKey);
+    const pubKeyBytes = tx.omitPublicKey ? new Uint8Array() : hexToBytes(this.publicKey);
     const toBytes =
       to !== null ? hexToBytes(to.startsWith("0x") ? to.slice(2) : to) : null;
     const message = transactionSigningBytes({
@@ -213,7 +213,7 @@ export class Wallet {
     return {
       sender,
       nonce,
-      publicKey: "0x" + this.publicKey,
+      publicKey: tx.omitPublicKey ? "0x" : "0x" + this.publicKey,
       payload: "0x" + bytesToHex(rawPayload),
       signature: "0x" + bytesToHex(signatureBytes),
       gasLimit,
@@ -265,8 +265,11 @@ export class ConnectedWallet {
   }
 
   async sendTransaction(tx: TransactionRequest): Promise<any> {
-    if (!tx.nonce) {
-      tx.nonce = await this.getNonce();
+    if (tx.nonce === undefined || tx.omitPublicKey === undefined) {
+      const account = await this.client.getAccount(this.address);
+      if (tx.nonce === undefined) tx.nonce = account.nonce;
+      // Send the key only until the chain has it.
+      if (tx.omitPublicKey === undefined) tx.omitPublicKey = account.publicKeyRegistered === true;
     }
     const signedTx = await this.wallet.signTransaction(tx);
     return await this.client.sendTransaction(signedTx);

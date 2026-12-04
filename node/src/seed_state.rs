@@ -20,7 +20,17 @@ pub struct RevealState {
     pub commitment: String,
     /// Reveals left in the registered chain.
     pub remaining: u64,
+    /// Which of the key's chains this is (`seed_reveal::chain_secret`):
+    /// 0 at registration, +1 per `rotate`.
+    #[serde(default)]
+    pub generation: u64,
 }
+
+/// A chain may be replaced once at most this many reveals are left (about
+/// 25 days for a validator proposing a quarter of 3 s blocks). Only then:
+/// rotating at will would let a validator pick among chains, and so among
+/// the seeds it will reveal.
+pub const ROTATE_WINDOW: u64 = 100_000;
 
 impl RevealState {
     pub fn commitment(&self) -> Result<Hash, String> {
@@ -92,9 +102,45 @@ pub async fn register(
         &RevealState {
             commitment: hex::encode(anchor),
             remaining: length,
+            generation: 0,
         },
     )
     .await
+}
+
+/// Replace a validator's chain with its next generation, whose anchor is
+/// `anchor` (`node key-info --generation <n>`). Allowed once
+/// `ROTATE_WINDOW` or fewer reveals are left. Returns the new generation.
+pub async fn rotate(
+    trie: &Arc<Mutex<PatriciaTrie>>,
+    public_key: &[u8],
+    anchor: Hash,
+    length: u64,
+) -> Result<u64, String> {
+    if length == 0 {
+        return Err("seed chain length must be positive".into());
+    }
+    let state = get(trie, public_key)
+        .await?
+        .ok_or("only a registered validator has a seed chain to rotate")?;
+    if state.remaining > ROTATE_WINDOW {
+        return Err(format!(
+            "seed chain can be rotated once {} or fewer reveals are left ({} left)",
+            ROTATE_WINDOW, state.remaining
+        ));
+    }
+    let generation = state.generation + 1;
+    put(
+        trie,
+        public_key,
+        &RevealState {
+            commitment: hex::encode(anchor),
+            remaining: length,
+            generation,
+        },
+    )
+    .await?;
+    Ok(generation)
 }
 
 /// The proposer's commitment that `header`'s reveal must open.

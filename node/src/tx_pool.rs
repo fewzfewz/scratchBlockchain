@@ -20,6 +20,7 @@ pub struct TxPool {
     aa: Arc<Mutex<AccountAbstractionExecutor>>,
     /// When set, admission checks the sender's committed balance and nonce.
     accounts: Option<AccountReader>,
+    key_resolver: Option<Arc<common::validation::KeyResolver>>,
 }
 
 impl TxPool {
@@ -28,6 +29,7 @@ impl TxPool {
             mev: Arc::new(Mutex::new(MevMempool::new(config, validator_pubkeys))),
             aa: Arc::new(Mutex::new(AccountAbstractionExecutor::new(AA_MAX_BUNDLE))),
             accounts: None,
+            key_resolver: None,
         }
     }
 
@@ -35,6 +37,27 @@ impl TxPool {
     pub fn with_account_reader(mut self, accounts: AccountReader) -> Self {
         self.accounts = Some(accounts);
         self
+    }
+
+    /// Registered public keys, for transactions that omit theirs.
+    pub fn with_key_resolver(self, resolver: Arc<common::validation::KeyResolver>) -> Self {
+        self.mev.lock().set_key_resolver(resolver.clone());
+        Self {
+            key_resolver: Some(resolver),
+            ..self
+        }
+    }
+
+    /// Authenticate `tx` (resolving an omitted public key), as admission
+    /// will. For a clear error at RPC submission.
+    pub fn verify_signature(&self, tx: &Transaction, chain_id: u64) -> Result<(), String> {
+        match &self.key_resolver {
+            Some(resolve) => {
+                common::validation::verify_tx_signature_with(tx, chain_id, resolve.as_ref())
+            }
+            None => common::validation::verify_tx_signature(tx, chain_id),
+        }
+        .map_err(|e| e.to_string())
     }
 
     /// Reject what can never execute: a nonce already used or too far
