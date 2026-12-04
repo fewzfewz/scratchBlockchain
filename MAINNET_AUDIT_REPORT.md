@@ -241,6 +241,32 @@ New nodes replay from genesis, and sync trusts whatever chain carries valid cert
 
 **Metrics (second batch):** `blockchain_proposal_validate_seconds`, `blockchain_block_interval_seconds` and `blockchain_proposals_rejected_total`. Tracing spans on block production, proposal validation, block apply/execute and snapshots; `NODE_LOG_FORMAT=json` emits JSON lines with the span and its fields (height, txs). Still open: an OpenTelemetry (OTLP) exporter; deferred because its dependencies did not fit on the build machine's disk.
 
+**Economics, block time, load tests, remote signer, model check (December 2026):**
+- **Issuance (`node/src/economics.rs`, `docs/ECONOMICS.md`):**
+  - The fixed 10+1 NBL per block, which had no cap, is replaced by Cosmos-style inflation that targets a staked share: 7–20% a year, moving toward 67% of the supply staked.
+  - Supply is tracked exactly in state: genesis + issued − burned + bridged − slashed.
+  - Each block's provision goes, by stake, to the validators that signed the last commit. Each validator keeps its commission, then the rest is split pro rata between its own stake and its delegators.
+  - Delegator rewards use a per-validator reward index (O(validators) per block). They are paid by a new `claim_rewards` staking action and automatically on `undelegate`.
+  - `GET /staking` reports inflation, supply and bonded ratio; `GET /delegations/{addr}` reports unclaimed rewards. STORAGE_FORMAT 5.
+- **Block time enforced:**
+  - `consensus.block_time_ms` was never used: blocks came as fast as consensus finished, about 0.2 s on localhost. Every block-counted period (unbonding "7 days", epochs, governance, upgrade delay) and the issuance rate assume 3 s.
+  - The next proposer now waits `block_time_ms` after a commit (CometBFT's `timeout_commit`), and the round-0 propose timeout is extended by the same amount. Measured: 3.19 s blocks when idle, every block in round 0.
+- **Load test (`tools/loadgen`):**
+  - Measured on 4 validators, localhost: about **380 transfers/s sustained**, the 30M gas limit at a 3.65 s interval. At 200 tx/s the p50 latency is 2.7 s.
+  - Overload is handled by mempool backpressure, with no failed rounds.
+  - Without the block time, consensus plus execution reach about 700 tx/s.
+  - Full results: `tools/loadgen/README.md`.
+- **Remote signer (`signer/`, `docs/REMOTE_SIGNER.md`):**
+  - `nebula-signer` holds the validator key and signs votes, proposals, headers (sent whole, never a bare hash) and VRF proofs, over MAC-authenticated TCP.
+  - It keeps its own fsynced double-sign watermark and refuses lower or conflicting messages.
+  - Enable it on the node with `validator.remote_signer`. Tested live: a devnet validator proposed and voted through it.
+- **Model check (`consensus/spec/nebula_bft.qnt`):**
+  - A Quint model of the engine's rules, one height, with a Byzantine validator that equivocates.
+  - A scripted lock attack fails against the engine's rules but breaks agreement once locks are removed, which shows the model catches real bugs.
+  - Random simulation (300,000 runs) found no violation, but it does not find the mutant's bug either, so it is weak evidence.
+  - Still open: exhaustive bounded checking with Apalache at the depth the attack needs (about 30 steps).
+- **OpenTelemetry:** spans export over OTLP/HTTP when built with `--features otlp` and `OTEL_EXPORTER_OTLP_ENDPOINT` is set. The feature is off by default because of its dependency size.
+
 **H4 note:** block-sync requests were already rate-limited per peer (`MessageType::BlockRequest`); the line above saying otherwise is stale. Sync responses are now built from the stored block bytes without decoding and re-encoding them; the message is byte-identical to before, so old and new nodes interoperate.
 
 **Low**
